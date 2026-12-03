@@ -404,7 +404,7 @@ def _image_from_block(block: _ContentBlock, next_block: _ContentBlock | None,
     return None, consumed_next
 
 
-def _parse_tool_result(c: Call, block: _ToolResultBlock, allowed_roots: Sequence[Path]) -> Answer | ToolFailed:
+def _parse_tool_result(c: Call, wire_name: str, block: _ToolResultBlock, allowed_roots: Sequence[Path]) -> Answer | ToolFailed:
     content = block.get("content")
     raw_blocks: list[_ContentBlock]
     if isinstance(content, str):
@@ -443,6 +443,9 @@ def _parse_tool_result(c: Call, block: _ToolResultBlock, allowed_roots: Sequence
     text = "".join(texts)
     if block.get("is_error"):
         return ToolFailed(c, text)
+    # When an MCP tool returns empty content, Claude Code substitutes "(<wire_name> completed with no output)".
+    if not images and text == f"({wire_name} completed with no output)":
+        text = ""
     return Answer(text, tuple(images))
 
 
@@ -513,7 +516,7 @@ class Session:
         self._sentinel = f"claude-mcp-call:{secrets.token_hex(8)}"
         self._to_claude: queue.Queue[list[WireCall] | None] = queue.Queue()
         self._from_claude: queue.Queue[TurnPayload] = queue.Queue()
-        self._pending_calls: dict[str, Call] = {}
+        self._pending_calls: dict[str, tuple[Call, str]] = {}
         self._server: _LocalServer | None = None
         self._proc: subprocess.Popen[str] | None = None
         self._stderr: deque[str] = deque(maxlen=200)
@@ -562,7 +565,8 @@ class Session:
                             if isinstance(block, dict) and block.get("type") == "tool_result":
                                 tid = str(block.get("tool_use_id", ""))
                                 if tid in pending:
-                                    parsed[tid] = _parse_tool_result(pending[tid], block, outer._allowed_roots)
+                                    orig_call, wire_name = pending[tid]
+                                    parsed[tid] = _parse_tool_result(orig_call, wire_name, block, outer._allowed_roots)
                 outer._from_claude.put((tool_names, parsed))
                 action: list[WireCall] | None = None
                 while not outer._closing.is_set():
@@ -687,7 +691,7 @@ class Session:
             answers: list[Answer | ToolFailed | None] = [None] * len(calls)
             wire_calls: list[WireCall] = []
             id_to_index: dict[str, int] = {}
-            pending: dict[str, Call] = {}
+            pending: dict[str, tuple[Call, str]] = {}
 
             for index, c in enumerate(calls):
                 wire_name = _resolve_wire_name(c.server, c.tool, self._tools)
@@ -701,7 +705,7 @@ class Session:
                 # Serialize eagerly on the caller thread so non-JSON inputs fail immediately instead of hanging.
                 payload_json = json.dumps(dict(c.input))
                 call_id = f"c{self.turns}_{index}"
-                pending[call_id] = c
+                pending[call_id] = (c, wire_name)
                 id_to_index[call_id] = index
                 wire_calls.append((call_id, wire_name, payload_json))
 
