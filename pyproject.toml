@@ -1,13 +1,13 @@
 [project]
 name = "claude-mcp-call"
-version = "0.4.0"
+version = "0.5.0"
 description = "Call MCP tools and claude.ai connectors through Claude Code, with no model call"
 readme = "README.md"
 license = "MIT"
 authors = [
     { name = "Yarden Zamir", email = "dev@yarden-zamir.com" }
 ]
-requires-python = ">=3.13"
+requires-python = ">=3.15"
 dependencies = []
 
 [project.scripts]
