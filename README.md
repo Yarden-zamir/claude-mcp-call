@@ -37,7 +37,7 @@ teams, slack = call_many([
 ])
 ```
 
-Each answer is the text that the tool returned. A tool error raises `ToolFailed`.
+Each answer is the text that the tool returned. A tool error raises `ToolFailed`, with `.call` and the full `.reason`.
 `call_each` returns a `ToolFailed` in place of each failed answer and keeps the other answers. Use it when one server can be down.
 `config_dir=` uses another Claude Code login folder (`CLAUDE_CONFIG_DIR`), with its own claude.ai connectors and MCP servers.
 

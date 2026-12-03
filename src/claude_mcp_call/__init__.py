@@ -44,7 +44,12 @@ class ModelWasCalled(RuntimeError):
 
 
 class ToolFailed(RuntimeError):
-    pass
+    """A tool call that failed. `reason` is the full text that Claude Code or the server gave."""
+
+    def __init__(self, call: Call, reason: str):
+        self.call = call
+        self.reason = reason
+        super().__init__(f"{call.server}/{call.tool} {json.dumps(call.input)[:300]}: {reason[:500]}")
 
 
 def settings_for(calls: list[Call], timeout: int, deny: list[str], model_api: str) -> dict:
@@ -100,7 +105,7 @@ def session(calls: list[Call], timeout: int = 120, deny: list[str] | None = None
     for c, hook_id in zip(calls, started[1:], strict=True):
         response = responses[hook_id]
         if response["exit_code"] != 0 and not response.get("stderr", "").startswith(ANSWERED):
-            answers.append(ToolFailed(f"{c.server}/{c.tool} {json.dumps(c.input)[:300]}: {response.get('stderr', '')[:500]}"))
+            answers.append(ToolFailed(c, response.get("stderr", "")))
         else:
             answers.append(response.get("stdout", ""))
     return answers
