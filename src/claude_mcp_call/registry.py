@@ -146,20 +146,28 @@ class Registry:
                 self._tools.setdefault((profile.name, spec.server), []).append(spec)
 
     def slugs(self) -> dict[str, str]:
-        """Server name -> slug. On a clash the plugin keeps the bare slug; others get `-<source>` appended."""
+        """Server name -> slug, unique and never equal to an alias key that points elsewhere (aliases resolve first,
+        so such a slug would not round-trip). On a clash the plugin keeps the bare slug; others get `-<source>`,
+        then `-<n>`."""
         best: dict[str, ServerInfo] = {}
         for _, info in self._servers.values():
             if info.name not in best or _rank(info) < _rank(best[info.name]):
                 best[info.name] = info
+        aliases = self.config.aliases
         out: dict[str, str] = {}
         taken: set[str] = set()
         for info in sorted(best.values(), key=lambda i: (_rank(i), i.name)):
-            slug = derive_slug(info.name)
-            if slug in taken:
-                slug = f"{slug}-{slugify(info.source) or 'server'}"
+            base = derive_slug(info.name)
+
+            def free(slug: str, name: str = info.name, own: str = base) -> bool:
+                return slug not in taken and (slug not in aliases or aliases[slug] in (name, own))
+
+            slug = base
+            if not free(slug):
+                slug = f"{base}-{slugify(info.source) or 'server'}"
                 n = 2
-                while slug in taken:
-                    slug = f"{derive_slug(info.name)}-{n}"
+                while not free(slug):
+                    slug = f"{base}-{n}"
                     n += 1
             taken.add(slug)
             out[info.name] = slug

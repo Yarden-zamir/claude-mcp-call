@@ -22,7 +22,6 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .engine import (
-    ISOLATION_ENV,
     MODEL_PATH,
     BoundedHandler,
     Call,
@@ -32,6 +31,8 @@ from .engine import (
     Worker,
     WorkerError,
     child_env,
+    loopback_no_proxy,
+    settings_env,
 )
 
 __all__ = ["VerifyFailed", "VerifyReport", "main", "verify"]
@@ -75,7 +76,7 @@ class _Trap:
 
 def _check_trap(trap: _Trap, config_dir: Path | None, claude: Sequence[str], say: Callable[[str], None],
                 report: VerifyReport) -> None:
-    settings = json.dumps({"env": ISOLATION_ENV | {"ANTHROPIC_BASE_URL": trap.url}, "disableAllHooks": True})
+    settings = json.dumps({"env": settings_env(trap.url, loopback_no_proxy()), "disableAllHooks": True})
     started = time.monotonic()
     prompt = subprocess.Popen([*claude, "-p", "say hi", "--model", "haiku", "--tools", "", "--no-session-persistence",
                                "--setting-sources", "user", "--settings", settings],
@@ -103,6 +104,8 @@ def _require_zero(worker: Worker, trap: _Trap) -> None:
         raise ModelWasCalled(f"the worker sent requests to the trap: {trap.hits}")
     if worker.served_by_anthropic is not False or not worker.inits_seen:
         raise ModelWasCalled(f"no explicit served_by_anthropic=false (got {worker.served_by_anthropic!r})")
+    if worker.inits_seen < worker.results_seen:
+        raise ModelWasCalled(f"only {worker.inits_seen} system:init events for {worker.results_seen} results")
     if not worker.results_seen or worker.total_cost_usd != 0:
         raise ModelWasCalled(f"cost evidence missing or non-zero: {worker.results_seen} results, total_cost_usd={worker.total_cost_usd}")
     if not worker.conversation.main_requests:
@@ -114,7 +117,7 @@ def verify(probe: Call | None = None, *, config_dir: str | os.PathLike[str] | No
            env: Mapping[str, str] | None = None) -> VerifyReport:
     """Run the self-test. Raises VerifyFailed, ModelWasCalled or ToolFailed; returns the passed checks."""
     report = VerifyReport()
-    profile = Path(config_dir).expanduser() if config_dir else None
+    profile = Path(config_dir).expanduser().resolve() if config_dir else None  # the trap and worker run elsewhere
 
     def ok(line: str) -> None:
         report.checks.append(line)

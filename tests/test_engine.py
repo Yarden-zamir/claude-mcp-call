@@ -343,3 +343,45 @@ def test_loopback_rejects_bad_lengths() -> None:
             assert info.value.code == code
     finally:
         server.close()
+
+
+def test_settings_env_forces_both_proxy_bypass_spellings() -> None:
+    from claude_mcp_call.engine import loopback_no_proxy
+
+    settings = build_settings("http://127.0.0.1:1", no_proxy=loopback_no_proxy({"no_proxy": "corp"}))
+    env = settings["env"]
+    assert isinstance(env, dict)
+    assert env["NO_PROXY"] == env["no_proxy"] == "corp,127.0.0.1,localhost"
+
+
+def test_spill_path_formats() -> None:
+    from claude_mcp_call.engine import spill_path
+
+    builtin = "<persisted-output>\nOutput too large (195.3KB). Full output saved to: /a/b.txt\n\nPreview\n</persisted-output>"
+    mcp = ("Error: result (200,000 characters across 1 line) exceeds maximum allowed tokens. Output has been saved to "
+           "/p/-slug/conv/tool-results/mcp-echo-big-1-x.txt.\nFormat: Plain text\nSearch within the file.\n")
+    assert spill_path(builtin) == "/a/b.txt"
+    assert spill_path(mcp) == "/p/-slug/conv/tool-results/mcp-echo-big-1-x.txt"
+    assert spill_path("Error: something else") is None
+    assert spill_path("plain text") is None
+
+
+def test_mcp_spill_is_unwrapped_only_when_owned(tmp_path: Path) -> None:
+    saved = tmp_path / "mcp-echo-big.txt"
+    saved.write_text("m" * 1000)
+    notice = ("Error: result (1,000 characters across 1 line) exceeds maximum allowed tokens. "
+              f"Output has been saved to {saved}.\nFormat: x\n")
+
+    def mine(path: Path) -> bool:
+        return path.is_relative_to(tmp_path.resolve())
+
+    assert parse_tool_result(Call("s", "t", {}), "w", {"content": notice}, mine) == "m" * 1000
+    assert parse_tool_result(Call("s", "t", {}), "w", {"content": notice}) == notice
+
+
+def test_relative_mcp_config_becomes_absolute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from claude_mcp_call.engine import absolute_config_arg
+
+    monkeypatch.chdir(tmp_path)
+    assert absolute_config_arg("a.json") == str((tmp_path / "a.json").resolve())
+    assert absolute_config_arg(' {"mcpServers": {}}') == ' {"mcpServers": {}}'

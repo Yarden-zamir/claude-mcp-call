@@ -123,3 +123,19 @@ def test_aliases_beat_slugs_and_may_target_a_slug() -> None:
     assert reg.resolve("c").name == "claude.ai Chat"
     with pytest.raises(RegistryError, match="unknown server 'dead'"):
         reg.resolve("dead")
+
+
+def test_alias_keys_reserve_their_slug() -> None:
+    reg = Registry(Config(aliases={"one": "two"}))
+    reg.add(DEFAULT, [ServerInfo("one", "connected", "user"), ServerInfo("two", "connected", "user")])
+    assert reg.slugs() == {"one": "one-user", "two": "two"}
+    for entry in reg.entries():
+        assert reg.resolve(entry.slug).name == entry.name  # every advertised slug round-trips
+    assert reg.resolve("one").name == "two"  # the alias wins
+    assert reg.resolve("one-user").name == "one"
+
+
+def test_self_alias_keeps_the_bare_slug() -> None:
+    reg = Registry(Config(aliases={"one": "one"}))
+    reg.add(DEFAULT, [ServerInfo("one", "connected", "user")])
+    assert reg.slugs() == {"one": "one"} and reg.resolve("one").name == "one"

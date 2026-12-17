@@ -20,6 +20,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import string
 import subprocess
@@ -29,7 +30,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NamedTuple, Self
 from urllib.parse import urlsplit
@@ -50,6 +51,8 @@ __all__ = [
     "child_env",
     "inspect_command",
     "login_command",
+    "loopback_no_proxy",
+    "settings_env",
 ]
 
 MODEL_PATH = "/v1/messages"
@@ -151,6 +154,7 @@ class ServerInfo:
     scope: str = ""
     error: str = ""
     read_only_tools: frozenset[str] = frozenset()
+    tool_names: frozenset[str] = frozenset()  # from `mcp_status`; empty when unknown
 
 
 class ModelWasCalled(RuntimeError):
@@ -195,23 +199,36 @@ def child_env(base_url: str, config_dir: str | os.PathLike[str] | None, base: Ma
         if key.startswith(SCRUBBED_PREFIXES) and key not in KEPT_PREFIXED_VARS:
             continue
         env[key] = value
-    raw_no_proxy = source.get("NO_PROXY") or source.get("no_proxy") or ""
-    parts = [p.strip() for p in raw_no_proxy.split(",") if p.strip()]
-    for host in ("127.0.0.1", "localhost"):
-        if host not in parts:
-            parts.append(host)
-    no_proxy = ",".join(parts)
+    no_proxy = loopback_no_proxy(source)
     env |= ISOLATION_ENV | {"ANTHROPIC_BASE_URL": base_url, "NO_PROXY": no_proxy, "no_proxy": no_proxy}
     if config_dir:
         env["CLAUDE_CONFIG_DIR"] = str(config_dir)
     return env
 
 
-def build_settings(base_url: str, deny: Iterable[str] = (), *, webfetch: bool = False) -> JSON:
+def loopback_no_proxy(env: Mapping[str, str] | None = None) -> str:
+    """The caller's NO_PROXY (either spelling) with 127.0.0.1 and localhost added."""
+    source = os.environ if env is None else env
+    raw = source.get("NO_PROXY") or source.get("no_proxy") or ""
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    for host in ("127.0.0.1", "localhost"):
+        if host not in parts:
+            parts.append(host)
+    return ",".join(parts)
+
+
+def settings_env(base_url: str, no_proxy: str = "127.0.0.1,localhost") -> dict[str, str]:
+    """The `env` block of a `--settings` file. Profile settings may set NO_PROXY or a proxy: the `--settings` env
+    beats them, so both bypass spellings are forced here as well as in the process env."""
+    return ISOLATION_ENV | {"ANTHROPIC_BASE_URL": base_url, "NO_PROXY": no_proxy, "no_proxy": no_proxy}
+
+
+def build_settings(base_url: str, deny: Iterable[str] = (), *, webfetch: bool = False,
+                   no_proxy: str = "127.0.0.1,localhost") -> JSON:
     """The `--settings` file. Its `env` beats the process env and user settings; only managed settings rank higher.
     Duplicate connectors are turned off with `deniedMcpServers` (never `allowedMcpServers`, which blocks plugins)."""
     settings: JSON = {
-        "env": ISOLATION_ENV | {"ANTHROPIC_BASE_URL": base_url},
+        "env": settings_env(base_url, no_proxy),
         "disableAllHooks": True,
         "deniedMcpServers": [{"serverName": name} for name in dict.fromkeys(deny)],
     }
@@ -436,13 +453,24 @@ def _is_content_blocks(parsed: object) -> bool:
     return True
 
 
+_MCP_SPILL = re.compile(r"\AError: result \([^)]*\) exceeds maximum allowed tokens\. Output has been saved to (/[^\n]+?)\.(?:\n|\Z)")
+
+
+def spill_path(text: str) -> str | None:
+    """The file named by a Claude Code spill notice, in either format: `<persisted-output> ... Full output saved
+    to: <path>` (built-in tools) or `Error: result (...) exceeds maximum allowed tokens. Output has been saved to
+    <path>.` (MCP tools)."""
+    if text.startswith("<persisted-output>") and "Full output saved to: " in text:
+        return text.split("Full output saved to: ", 1)[1].partition("\n")[0].strip() or None
+    match = _MCP_SPILL.match(text)
+    return match.group(1) if match else None
+
+
 def unwrap_persisted(text: str, allowed: PathCheck) -> list[JSON] | None:
-    """Claude Code spills a large tool output to a file and sends `<persisted-output>` instead. Read the file
-    now, while it exists, only when `allowed` proves the current session wrote it. None keeps the original text."""
-    if not text.startswith("<persisted-output>") or "Full output saved to: " not in text:
-        return None
-    raw_path = text.split("Full output saved to: ", 1)[1].partition("\n")[0].strip()
-    if not raw_path:
+    """Claude Code spills a large tool output to a file and sends a notice instead. Read the file now, while it
+    exists, only when `allowed` proves this worker's session wrote it. None keeps the original notice."""
+    raw_path = spill_path(text)
+    if raw_path is None:
         return None
     saved = _readable(Path(raw_path), allowed)
     if saved is None:
@@ -541,6 +569,7 @@ class _Planned:
     call_id: str
     call: Call
     payload: str
+    wire: str = ""
 
 
 @dataclass
@@ -567,7 +596,13 @@ class Conversation:
     main_requests: int = 0
     side_requests: int = 0
     webfetch_echoes: int = 0
+    marked: deque[str] = field(default_factory=lambda: deque(maxlen=MESSAGE_COUNT_HISTORY))
     _counter: int = 0
+
+    def saw(self, marker: str) -> bool:
+        """True when a main request's latest user message carried `marker`: evidence of this very turn."""
+        with self.lock:
+            return marker in self.marked
 
     def plan(self, token: str, calls: Sequence[_Planned]) -> None:
         with self.lock:
@@ -654,6 +689,11 @@ class Conversation:
                     if call_id in self.pending:
                         call, wire = self.pending.pop(call_id)
                         self.results[call_id] = parse_tool_result(call, wire, block, self.allowed)
+        current = next((m for m in reversed(messages) if m.get("role") == "user" and not _has_tool_results(m)), None)
+        if current is not None:
+            marker = _MARKER.search("\n".join(message_texts(current)))
+            if marker and marker.group(0) not in self.marked:
+                self.marked.append(marker.group(0))
         last_user = next((m for m in reversed(messages) if m.get("role") == "user"), None)
         content = None if last_user is None else last_user.get("content")
         has_results = isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
@@ -663,8 +703,9 @@ class Conversation:
             if token is not None:
                 wire_calls: list[tuple[str, str, str]] = []
                 for planned in self.plans.pop(token):
-                    wire = resolve_wire_name(planned.call, self.tool_names, self.builtins)
-                    if wire is None:
+                    # The worker checked owner and identity; here the exact wire name must still be on offer.
+                    wire = planned.wire or resolve_wire_name(planned.call, self.tool_names, self.builtins)
+                    if wire is None or wire not in self.tool_names:
                         self.unresolved[planned.call_id] = planned.call
                         continue
                     self.pending[planned.call_id] = (planned.call, wire)
@@ -672,6 +713,18 @@ class Conversation:
                 if wire_calls:
                     return tool_use_sse(msg_id, wire_calls) if stream else _tool_use_json(msg_id, wire_calls)
         return text_sse(msg_id, "ok") if stream else text_json(msg_id, "ok")
+
+
+_MARKER = re.compile(r"\[turn [0-9a-f]{16}\]")
+
+
+def new_marker() -> str:
+    return f"[turn {secrets.token_hex(8)}]"
+
+
+def _has_tool_results(message: Mapping[str, object]) -> bool:
+    content = message.get("content")
+    return isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
 
 
 def _tool_use_json(msg_id: str, calls: Sequence[tuple[str, str, str]]) -> bytes:
@@ -821,15 +874,22 @@ def project_slug(cwd: Path) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", str(cwd.resolve()))
 
 
+def _signal_group(pgid: int, sig: int) -> None:
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, sig)
+
+
 # --- Worker -----------------------------------------------------------------------------------------
 
 
 def _server_info(raw: Mapping[str, object]) -> ServerInfo:
     tools = raw.get("tools")
     read_only: set[str] = set()
+    names: set[str] = set()
     if isinstance(tools, list):
         for tool in tools:
             if isinstance(tool, dict) and isinstance(tool.get("name"), str):
+                names.add(str(tool["name"]))
                 annotations = tool.get("annotations")
                 if isinstance(annotations, dict) and annotations.get("readOnly") is True:
                     read_only.add(str(tool["name"]))
@@ -837,8 +897,29 @@ def _server_info(raw: Mapping[str, object]) -> ServerInfo:
     return ServerInfo(
         name=str(raw.get("name", "")), status=str(raw.get("status", "")), source=str(raw.get("source") or ""),
         transport=str(raw.get("transport") or ""), scope=str(raw.get("scope") or ""),
-        error=error if isinstance(error, str) else "", read_only_tools=frozenset(read_only),
+        error=error if isinstance(error, str) else "", read_only_tools=frozenset(read_only), tool_names=frozenset(names),
     )
+
+
+def merge_observation(previous: Mapping[str, ServerInfo], observed: Iterable[ServerInfo]) -> dict[str, ServerInfo]:
+    """The newest complete observation (a `system:init` or an `mcp_status`) decides membership and status; richer
+    metadata that this observation lacks (transport, scope, tool names, readOnly) carries over from the last one."""
+    merged: dict[str, ServerInfo] = {}
+    for new in observed:
+        old = previous.get(new.name)
+        merged[new.name] = new if old is None else replace(
+            new, source=new.source or old.source, transport=new.transport or old.transport,
+            scope=new.scope or old.scope, read_only_tools=new.read_only_tools or old.read_only_tools,
+            tool_names=new.tool_names or old.tool_names,
+            error=new.error or (old.error if old.status == new.status else ""),
+        )
+    return merged
+
+
+def absolute_config_arg(entry: str | os.PathLike[str]) -> str:
+    """An `--mcp-config` value made independent of the child's cwd: paths become absolute, inline JSON stays."""
+    text = os.fspath(entry)
+    return text if text.lstrip().startswith("{") else str(Path(text).expanduser().resolve())
 
 
 class Worker:
@@ -860,12 +941,13 @@ class Worker:
                  mcp_config: Sequence[str] = (), timeout: float = 120.0, connect_timeout: float = 30.0,
                  clear_after_turns: int = CLEAR_AFTER_TURNS, clear_after_bytes: int = CLEAR_AFTER_BYTES,
                  claude: Sequence[str] = ("claude",), env: Mapping[str, str] | None = None):
-        self.config_dir = Path(config_dir).expanduser() if config_dir else None
-        self.cwd = Path(cwd).expanduser() if cwd else None
+        # Resolve against the caller's folder now: the child runs in another cwd.
+        self.config_dir = Path(config_dir).expanduser().resolve() if config_dir else None
+        self.cwd = Path(cwd).expanduser().resolve() if cwd else None
         self.chrome = chrome
         self.builtin_tools = tuple(builtin_tools)
         self.deny = tuple(deny)
-        self.mcp_config = tuple(str(p) for p in mcp_config)
+        self.mcp_config = tuple(absolute_config_arg(p) for p in mcp_config)
         self.timeout = timeout
         self.connect_timeout = connect_timeout
         self.clear_after_turns = clear_after_turns
@@ -889,9 +971,9 @@ class Worker:
         self.claude_code_version = ""
         self.slash_commands: tuple[str, ...] = ()
         self._violation: str | None = None
-        self._init_servers: dict[str, ServerInfo] = {}
-        self._status_servers: dict[str, ServerInfo] = {}
+        self._servers: dict[str, ServerInfo] = {}
         self._connectors_pending = False
+        self._readers: list[threading.Thread] = []
         self._lock = threading.RLock()
         self._cv = threading.Condition()
         self._inbox: deque[JSON] = deque()
@@ -929,24 +1011,32 @@ class Worker:
             self._server = FakeModelServer(self.conversation)
             settings_path = self._tmp / "settings.json"
             fd = os.open(settings_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            base = os.environ if self._base_env is None else self._base_env
             with os.fdopen(fd, "w") as file:
-                json.dump(build_settings(self._server.url, self.deny, webfetch="WebFetch" in self.builtin_tools), file)
+                json.dump(build_settings(self._server.url, self.deny, webfetch="WebFetch" in self.builtin_tools,
+                                         no_proxy=loopback_no_proxy(base)), file)
             command = build_command(settings_path, claude=self.claude, chrome=self.chrome,
                                     builtin_tools=self.builtin_tools, project=self.cwd is not None, mcp_config=self.mcp_config)
-            base = os.environ if self._base_env is None else self._base_env
             if self.cwd is None:
                 # A private folder per worker gives it its own ~/.claude/projects/<slug>: no other process spills there.
                 self._own_cwd = private_dir(neutral_cwd(base) / secrets.token_hex(8))
             workdir = (self.cwd or self._own_cwd or Path.cwd()).resolve()
-            self._outputs = self._projects / project_slug(workdir)
-            with suppress(OSError):
-                self._preexisting = frozenset(p.name for p in self._outputs.iterdir())
+            if self._own_cwd is not None:
+                # Only a private cwd proves that spill folders under its slug are this worker's. With a shared
+                # project cwd other sessions spill there too, so spill notices are kept as they are.
+                self._outputs = self._projects / project_slug(workdir)
+                with suppress(OSError):
+                    self._preexisting = frozenset(p.name for p in self._outputs.iterdir())
+            # A new session makes every process the worker starts (Claude Code, its MCP servers, their helpers)
+            # one process group that close() can end as a whole.
             self._proc = subprocess.Popen(
                 command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
-                cwd=workdir, env=child_env(self._server.url, self.config_dir, self._base_env),
+                cwd=workdir, env=child_env(self._server.url, self.config_dir, self._base_env), start_new_session=True,
             )
-            threading.Thread(target=self._read_stdout, name="cmcp-stdout", daemon=True).start()
-            threading.Thread(target=self._read_stderr, name="cmcp-stderr", daemon=True).start()
+            self._readers = [threading.Thread(target=self._read_stdout, name="cmcp-stdout", daemon=True),
+                             threading.Thread(target=self._read_stderr, name="cmcp-stderr", daemon=True)]
+            for reader in self._readers:
+                reader.start()
             self._turn("warm")
             self._settle(None)
             self._clear()
@@ -972,13 +1062,15 @@ class Worker:
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    proc.terminate()
+                    _signal_group(proc.pid, signal.SIGTERM)
                     try:
                         proc.wait(timeout=5)
                     except subprocess.TimeoutExpired:
-                        proc.kill()
+                        _signal_group(proc.pid, signal.SIGKILL)
                         proc.wait()
         finally:
+            if proc is not None:
+                self._end_group(proc.pid)
             self._proc = None
             if self._server is not None:
                 self._server.close()
@@ -996,6 +1088,20 @@ class Worker:
             self.state = WorkerState.CLOSED
             with self._cv:
                 self._cv.notify_all()
+
+    def _end_group(self, pgid: int) -> None:
+        """End every leftover process of the worker's group (helpers that inherited the pipes) and join the
+        readers, which return once the last writer of each pipe is gone."""
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if not any(r.is_alive() for r in self._readers):
+                break
+            _signal_group(pgid, sig)
+            for reader in self._readers:
+                reader.join(timeout=2)
+        _signal_group(pgid, signal.SIGKILL)
+
+    def readers_alive(self) -> bool:
+        return any(r.is_alive() for r in self._readers)
 
     def _is_own_artifact(self, path: Path) -> bool:
         """True for files in this worker's temp folder, or in a conversation folder that Claude Code created under
@@ -1043,7 +1149,7 @@ class Worker:
                 self.inits_seen += 1
                 servers = event.get("mcp_servers")
                 if isinstance(servers, list):
-                    self._init_servers = {s.name: s for s in (_server_info(x) for x in servers if isinstance(x, dict))}
+                    self._servers = merge_observation(self._servers, (_server_info(x) for x in servers if isinstance(x, dict)))
                 commands = event.get("slash_commands")
                 if isinstance(commands, list):
                     self.slash_commands = tuple(str(c) for c in commands)
@@ -1119,20 +1225,30 @@ class Worker:
         with self._cv:
             return self._inbox.popleft()
 
-    def _turn(self, text: str) -> JSON:
-        """One model turn. It must reach the local fake server and end successfully at $0, or the worker breaks."""
-        before = self.conversation.snapshot()[0]
-        content = f"{self.sentinel} {text}"
+    def _fresh_init(self, before: int, what: str) -> None:
+        with self._cv:
+            fresh = self.inits_seen - before
+        if fresh < 1:
+            raise ModelWasCalled(f"{what} finished without a fresh system:init saying served_by_anthropic=false")
+
+    def _turn(self, label: str, marker: str | None = None) -> JSON:
+        """One model turn, tagged with a unique marker. It must bring a fresh explicit-false `system:init`, a local
+        model request whose current user message carries the marker, and a successful $0 result; else BROKEN."""
+        marker = marker or new_marker()
+        content = f"{self.sentinel} {label} {marker}"
+        with self._cv:
+            inits = self.inits_seen
         try:
             result = self._send_user(content, "a turn")
             self.turns += 1
             self.turns_since_clear += 1
             self.bytes_since_clear += len(content.encode())
             self._check_evidence()
+            self._fresh_init(inits, "a turn")
             if result.get("is_error") or result.get("subtype") != "success":
                 raise WorkerError(f"turn failed: {json.dumps(result, default=str)[:500]}")
-            if self.conversation.snapshot()[0] <= before:
-                raise ModelWasCalled("a turn finished without any request to the local fake model server")
+            if not self.conversation.saw(marker):
+                raise ModelWasCalled("a turn finished without a local model request for this turn (missing or stale)")
         except BaseException:
             self.state = WorkerState.BROKEN
             raise
@@ -1158,13 +1274,14 @@ class Worker:
         servers = status.get("mcpServers")
         infos = [_server_info(s) for s in servers if isinstance(s, dict)] if isinstance(servers, list) else []
         with self._cv:
-            self._status_servers = {s.name: s for s in infos}
+            if isinstance(servers, list):
+                self._servers = merge_observation(self._servers, infos)
             self._connectors_pending = bool(status.get("connectorsPending"))
-        return infos
+            return [self._servers[i.name] for i in infos]
 
     def _infos(self) -> dict[str, ServerInfo]:
         with self._cv:
-            return dict(self._init_servers) | self._status_servers
+            return dict(self._servers)
 
     def _settle(self, names: Iterable[str] | None) -> None:
         """Run cheap local turns until the named servers (all when None) stop `pending` and claude.ai connectors
@@ -1199,12 +1316,14 @@ class Worker:
         started = time.monotonic()
         with self._cv:
             resets = self.resets
+            inits = self.inits_seen
         try:
             result = self._send_user("/clear", "/clear")
             self._wait(lambda: self.resets > resets, "/clear reset", self.timeout)
             self._check_evidence()
-            if result.get("is_error"):
+            if result.get("is_error") or result.get("subtype") != "success":
                 raise WorkerError(f"/clear failed: {json.dumps(result, default=str)[:500]}")
+            self._fresh_init(inits, "/clear")
         except BaseException:
             self.state = WorkerState.BROKEN
             raise
@@ -1246,14 +1365,22 @@ class Worker:
         merged = self._infos()
         return [merged[name] for name in sorted(merged)]
 
-    def _owner(self, wire: str, infos: Mapping[str, ServerInfo]) -> str | None:
-        """The one server whose prefix owns `wire`; None when none or several (ambiguous) do."""
+    @staticmethod
+    def _owners(wire: str, infos: Mapping[str, ServerInfo]) -> list[str]:
+        """Servers that can own `wire`. Prefixes can overlap (`echo` and `echo__extra` both match
+        `mcp__echo__extra__hi`); a server's known tool list (from `mcp_status`) rules it out when it lacks the tool."""
         owners = [n for n in infos if wire.startswith(wire_prefix(n))]
-        if not owners:
-            return None
-        longest = max(len(wire_prefix(n)) for n in owners)
-        best = [n for n in owners if len(wire_prefix(n)) == longest]
-        return best[0] if len(best) == 1 else None
+        if len(owners) > 1:
+            narrowed = [n for n in owners
+                        if not infos[n].tool_names or wire.removeprefix(wire_prefix(n)) in
+                        {sanitize_name(t) for t in infos[n].tool_names} | set(infos[n].tool_names)]
+            owners = narrowed or owners
+        return owners
+
+    def _owner(self, wire: str, infos: Mapping[str, ServerInfo]) -> str | None:
+        """The one server that owns `wire`; None when none or several (ambiguous) do."""
+        owners = self._owners(wire, infos)
+        return owners[0] if len(owners) == 1 else None
 
     def tool_specs(self, server: str | None = None) -> list[ToolSpec]:
         """Full input schemas of the tools Claude Code offered in the last turn (MCP tools and enabled built-ins)."""
@@ -1285,18 +1412,26 @@ class Worker:
 
     # -- calls --
 
-    def _reject(self, call: Call, infos: Mapping[str, ServerInfo], names: frozenset[str]) -> str | None:
-        """Why `call` must not be dispatched, checked against the exact server identity and enabled built-ins."""
-        reason = None
+    def _resolve(self, call: Call, infos: Mapping[str, ServerInfo], names: frozenset[str]) -> tuple[str | None, str]:
+        """(reason, wire): why `call` must not be dispatched, or the exact wire name to dispatch. Checks the exact
+        server identity, the owner of the wire name (the same rule as `tool_specs`) and the enabled built-ins."""
+        unavailable = unavailable_reason(call, infos, names, self.config_dir, self.builtin_tools)
         if not call.server:
-            if resolve_wire_name(call, names, self.conversation.builtins) is None:
-                reason = unavailable_reason(call, infos, names, self.config_dir, self.builtin_tools)
-        else:
-            info = infos.get(call.server)
-            twins = [n for n in infos if n != call.server and sanitize_name(n) == sanitize_name(call.server)]
-            if info is None or twins or info.status != "connected" or resolve_wire_name(call, names) is None:
-                reason = unavailable_reason(call, infos, names, self.config_dir, self.builtin_tools)
-        return reason
+            wire = resolve_wire_name(call, names, self.conversation.builtins)
+            return (unavailable, "") if wire is None else (None, wire)
+        info = infos.get(call.server)
+        twins = [n for n in infos if n != call.server and sanitize_name(n) == sanitize_name(call.server)]
+        wire = resolve_wire_name(call, names)
+        if info is None or twins or info.status != "connected" or wire is None:
+            return unavailable, ""
+        owners = self._owners(wire, infos)
+        if owners != [call.server]:
+            others = ", ".join(repr(n) for n in owners if n != call.server)
+            if call.server in owners:
+                return (f"tool name {wire!r} is ambiguous between {call.server!r} and {others}; "
+                        "deny one of the servers to call it"), ""
+            return f"{wire!r} belongs to {others}, not to {call.server!r} (no tool {call.tool!r} there)", ""
+        return None, wire
 
     def call_each(self, calls: Sequence[Call]) -> list[Answer | ToolFailed]:
         """Run `calls` in parallel in one turn. A failed call gives a ToolFailed in its place."""
@@ -1313,23 +1448,23 @@ class Worker:
             answers: list[Answer | ToolFailed | None] = [None] * len(calls)
             planned: list[tuple[int, _Planned]] = []
             for index, (c, payload) in enumerate(zip(calls, payloads, strict=True)):
-                reason = self._reject(c, infos, names)
+                reason, wire = self._resolve(c, infos, names)
                 if reason is not None:
                     answers[index] = ToolFailed(c, reason)
                     continue
                 self._call_counter += 1
-                planned.append((index, _Planned(f"toolu_cmcp_{self._call_counter}", c, payload)))
+                planned.append((index, _Planned(f"toolu_cmcp_{self._call_counter}", c, payload, wire)))
             if planned:
                 self._dispatch(planned, answers)
             self._maybe_clear()
             return [a for a in answers if a is not None]
 
     def _dispatch(self, planned: Sequence[tuple[int, _Planned]], answers: list[Answer | ToolFailed | None]) -> None:
-        token = f"[turn {secrets.token_hex(6)}]"
-        self.conversation.plan(token, [p for _, p in planned])
+        marker = new_marker()
+        self.conversation.plan(marker, [p for _, p in planned])
         self.state = WorkerState.IN_FLIGHT
         try:
-            self._turn(token)
+            self._turn("call", marker)
         finally:
             outcomes = self.conversation.take(p.call_id for _, p in planned)
         missing = [p.call for _, p in planned if outcomes[p.call_id] is None]

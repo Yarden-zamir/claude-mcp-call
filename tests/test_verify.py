@@ -54,3 +54,24 @@ def test_verify_fails_on_cost_evidence(fake_claude: tuple[str, ...], monkeypatch
     monkeypatch.setenv("FAKE_COST", "missing")
     with pytest.raises(ModelWasCalled, match="numeric total_cost_usd"):
         verify(claude=fake_claude, say=lambda _: None, connect_timeout=2)
+
+
+@pytest.mark.parametrize("case", [("FAKE_SKIP_INIT", "1", "system:init"), ("FAKE_CLEAR_FAIL_FROM", "2", "/clear failed")])
+def test_verify_fails_on_missing_init_or_failed_clear(fake_claude: tuple[str, ...], monkeypatch: pytest.MonkeyPatch,
+                                                      case: tuple[str, str, str]) -> None:
+    from claude_mcp_call import ModelWasCalled, WorkerError
+
+    knob, value, match = case
+    monkeypatch.setenv(knob, value)
+    with pytest.raises((ModelWasCalled, WorkerError), match=match):
+        verify(claude=fake_claude, say=lambda _: None, connect_timeout=2)
+
+
+def test_verify_resolves_a_relative_profile(fake_claude: tuple[str, ...], tmp_path: os.PathLike[str],
+                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    from pathlib import Path
+
+    monkeypatch.chdir(tmp_path)
+    (Path(tmp_path) / "rel").mkdir()
+    report = verify(Call("echo", "big", {}), config_dir="rel", claude=fake_claude, say=lambda _: None, connect_timeout=2)
+    assert "60000 chars" in report.checks[3]

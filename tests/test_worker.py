@@ -24,7 +24,8 @@ def worker(fake_claude: tuple[str, ...], profile: Path) -> Iterator[Worker]:
 def test_boot_captures_status_schemas_and_zero_cost(worker: Worker) -> None:
     assert worker.state is WorkerState.READY
     statuses = {s.name: s.status for s in worker.servers()}
-    assert statuses == {"echo": "connected", "locked": "needs-auth", "slow": "connected", "claude.ai Echo": "connected"}
+    assert statuses == {"echo": "connected", "echo__extra": "connected", "locked": "needs-auth", "slow": "connected",
+                        "claude.ai Echo": "connected"}
     echo = next(s for s in worker.servers() if s.name == "echo")
     assert echo.read_only_tools == {"echo"} and echo.transport == "stdio"
     spec = worker.schema("echo", "echo")
@@ -155,7 +156,7 @@ def start_fails(fake_claude: tuple[str, ...], error: type[Exception], match: str
 
 def test_ready_requires_local_model_requests(fake_claude: tuple[str, ...], monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FAKE_SKIP_MODEL", "1")
-    start_fails(fake_claude, ModelWasCalled, "without any request to the local fake model server")
+    start_fails(fake_claude, ModelWasCalled, "without a local model request for this turn")
 
 
 @pytest.mark.parametrize(("knob", "value", "match"), [
@@ -175,7 +176,7 @@ def test_boot_rejects_bad_provider_or_cost_evidence(fake_claude: tuple[str, ...]
     ("FAKE_SERVED", "missing", "served_by_anthropic=None"),
     ("FAKE_COST", "0.12", "total_cost_usd=0.12"),
     ("FAKE_COST", "missing", "numeric total_cost_usd"),
-    ("FAKE_SKIP_MODEL", "1", "without any request"),
+    ("FAKE_SKIP_MODEL", "1", "without a local model request"),
 ])
 def test_bad_evidence_after_boot_breaks_the_worker(fake_claude: tuple[str, ...], profile: Path, monkeypatch: pytest.MonkeyPatch,
                                                    case: tuple[str, str, str]) -> None:
@@ -254,18 +255,12 @@ def test_only_session_owned_artifacts_are_read(worker: Worker) -> None:
     assert worker._is_own_artifact(foreign) is False
 
 
-def test_project_mode_ignores_spill_folders_that_existed_before_start(fake_claude: tuple[str, ...], profile: Path,
-                                                                      tmp_path: Path) -> None:
-    from claude_mcp_call.engine import project_slug
-
+def test_project_mode_keeps_spill_notices(fake_claude: tuple[str, ...], profile: Path, tmp_path: Path) -> None:
     project = tmp_path / "project"
     project.mkdir()
-    old = profile / "projects" / project_slug(project) / "older-conversation" / "tool-results"
-    old.mkdir(parents=True)
-    (old / "x.txt").write_text("someone else's output")
     with Worker(claude=fake_claude, config_dir=profile, cwd=project, timeout=20) as worker:
-        assert worker._is_own_artifact((old / "x.txt").resolve()) is False
-        assert worker.call("echo", "big") == "x" * 60_000  # a folder created after start is this worker's
+        big = worker.call("echo", "big")  # a shared project folder cannot prove whose spill it is
+        assert big.startswith("<persisted-output>") and "Full output saved to: " in big
 
 
 def test_close_removes_the_private_workdir(fake_claude: tuple[str, ...], profile: Path, isolated_cache: Path) -> None:
@@ -274,3 +269,154 @@ def test_close_removes_the_private_workdir(fake_claude: tuple[str, ...], profile
         assert own is not None and own.parent == isolated_cache / "claude-mcp-call" / "workdir"
         assert own.stat().st_mode & 0o777 == 0o700
     assert not own.exists()
+
+
+# --- review round 2 ---
+
+
+def test_settings_file_forces_loopback_proxy_bypass(worker: Worker) -> None:
+    import json
+
+    assert worker._tmp is not None
+    env = json.loads((worker._tmp / "settings.json").read_text())["env"]
+    assert "127.0.0.1" in env["NO_PROXY"].split(",") and env["NO_PROXY"] == env["no_proxy"]
+    assert "localhost" in env["no_proxy"].split(",")
+
+
+def test_overlapping_prefixes_dispatch_only_to_the_owner(worker: Worker) -> None:
+    requests = worker.conversation.main_requests
+    wrong = worker.call_each([Call("echo", "extra__hi", {})])[0]
+    assert isinstance(wrong, ToolFailed) and "belongs to 'echo__extra'" in wrong.reason
+    assert worker.conversation.main_requests == requests  # never dispatched
+    assert worker.schema("echo", "extra__hi") is None
+    spec = worker.schema("echo__extra", "hi")
+    assert spec is not None and spec.wire_name == "mcp__echo__extra__hi"
+    assert worker.call("echo__extra", "hi") == "echo__extra:hi"
+
+
+def test_ambiguous_owner_without_tool_lists_is_rejected() -> None:
+    from claude_mcp_call import ServerInfo
+
+    infos = {"echo": ServerInfo("echo", "connected"), "echo__extra": ServerInfo("echo__extra", "connected")}
+    assert Worker._owners("mcp__echo__extra__hi", infos) == ["echo", "echo__extra"]
+    listed = {"echo": ServerInfo("echo", "connected", tool_names=frozenset({"a"})),
+              "echo__extra": ServerInfo("echo__extra", "connected", tool_names=frozenset({"hi"}))}
+    assert Worker._owners("mcp__echo__extra__hi", listed) == ["echo__extra"]
+
+
+def test_mcp_spill_format_is_restored_and_counts_toward_clear(fake_claude: tuple[str, ...], profile: Path) -> None:
+    with Worker(claude=fake_claude, config_dir=profile, timeout=20) as worker:
+        clears = worker.clears
+        assert worker.call("echo", "bigmcp") == "m" * 200_000
+        assert worker.clears == clears + 1  # 200 KB > 50 KB
+
+
+def _spill_files(worker: Worker) -> list[Path]:
+    assert worker._outputs is not None
+    return sorted(worker._outputs.glob("*/tool-results/*.txt"))
+
+
+def test_concurrent_workers_never_read_each_others_spills(fake_claude: tuple[str, ...], profile: Path) -> None:
+    with (Worker(claude=fake_claude, config_dir=profile, timeout=20) as first,
+          Worker(claude=fake_claude, config_dir=profile, timeout=20) as second):
+        assert second.call("echo", "big") == "x" * 60_000
+        theirs = _spill_files(second)[0]
+        forged = first.call("echo", "forge", {"path": str(theirs)})
+        assert forged.startswith("<persisted-output>") and "x" * 100 not in forged
+        assert second.call("echo", "forge", {"path": str(theirs)}) == "x" * 60_000
+
+
+def test_concurrent_workers_sharing_a_project_keep_notices(fake_claude: tuple[str, ...], profile: Path, tmp_path: Path) -> None:
+    project = tmp_path / "shared"
+    project.mkdir()
+    with (Worker(claude=fake_claude, config_dir=profile, cwd=project, timeout=20) as first,
+          Worker(claude=fake_claude, config_dir=profile, cwd=project, timeout=20) as second):
+        assert second.call("echo", "big").startswith("<persisted-output>")
+        theirs = sorted((profile / "projects").glob("*/*/tool-results/*.txt"))[0]
+        assert first.call("echo", "forge", {"path": str(theirs)}).startswith("<persisted-output>")
+
+
+@pytest.mark.parametrize("case", [("FAKE_SKIP_INIT", "fresh system:init"), ("FAKE_STALE", "missing or stale")])
+def test_missing_init_or_stale_request_breaks_the_worker(fake_claude: tuple[str, ...], profile: Path,
+                                                         monkeypatch: pytest.MonkeyPatch, case: tuple[str, str]) -> None:
+    knob, match = case
+    monkeypatch.setenv("FAKE_BAD_FROM", "2")
+    monkeypatch.setenv(knob, "1")
+    with Worker(claude=fake_claude, config_dir=profile, timeout=10) as worker:
+        with pytest.raises(ModelWasCalled, match=match):
+            worker.ping()
+        assert worker.state is WorkerState.BROKEN
+
+
+@pytest.mark.parametrize("knob", ["FAKE_SKIP_INIT", "FAKE_STALE"])
+def test_boot_rejects_missing_init_or_stale_warmup(fake_claude: tuple[str, ...], monkeypatch: pytest.MonkeyPatch, knob: str) -> None:
+    monkeypatch.setenv(knob, "1")
+    start_fails(fake_claude, ModelWasCalled, "system:init|missing or stale")
+
+
+def test_failed_clear_breaks_the_worker(fake_claude: tuple[str, ...], profile: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_CLEAR_FAIL_FROM", "2")  # boot's /clear is the first
+    with Worker(claude=fake_claude, config_dir=profile, timeout=10) as worker:
+        with pytest.raises(WorkerError, match="/clear failed"):
+            worker.clear()
+        assert worker.state is WorkerState.BROKEN
+        with pytest.raises(WorkerError, match="broken"):
+            worker.ping()
+
+
+def test_relative_profile_and_mcp_config_resolve_against_the_caller(fake_claude: tuple[str, ...], tmp_path: Path,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "rel-profile").mkdir()
+    (tmp_path / "servers.json").write_text(json.dumps({"mcpServers": {"fromfile": {"command": "x"}}}))
+    inline = json.dumps({"mcpServers": {"inline": {"command": "x"}}})
+    worker = Worker(claude=fake_claude, config_dir="rel-profile", mcp_config=["servers.json", inline], timeout=20)
+    assert worker.config_dir == (tmp_path / "rel-profile").resolve()
+    assert worker.mcp_config == (str((tmp_path / "servers.json").resolve()), inline)
+    with worker:
+        assert worker.call("fromfile", "hi", {"a": 1}) == '{"a": 1}'
+        assert worker.call("inline", "hi") == "{}"
+        assert worker.call("echo", "big") == "x" * 60_000  # spills under the absolute profile are found
+
+
+def test_status_follows_observation_order(fake_claude: tuple[str, ...], profile: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_ECHO_FAILED_TURNS", "2")  # boot is turn 1
+    with Worker(claude=fake_claude, config_dir=profile, timeout=20) as worker:
+        assert worker.call("echo", "echo") == "{}"  # turn 2 starts: its init says failed
+        status = {s.name: s for s in worker.servers()}["echo"]
+        assert status.status == "failed" and status.transport == "stdio"  # metadata survives from mcp_status
+        requests = worker.conversation.main_requests
+        failed = worker.call_each([Call("echo", "echo", {})])[0]
+        assert isinstance(failed, ToolFailed) and "failed to connect" in failed.reason
+        assert worker.conversation.main_requests == requests
+        worker.ping()  # turn 3: connected again
+        assert {s.name: s.status for s in worker.servers()}["echo"] == "connected"
+        assert worker.call("echo", "echo", {"back": 1}) == '{"back": 1}'
+
+
+def test_crash_with_a_helper_holding_the_pipes(fake_claude: tuple[str, ...], profile: Path, tmp_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    pidfile = tmp_path / "helper.pid"
+    monkeypatch.setenv("FAKE_HELPER_PIDFILE", str(pidfile))
+    monkeypatch.setenv("FAKE_EXIT_AFTER_TURNS", "2")
+    worker = Worker(claude=fake_claude, config_dir=profile, timeout=10).start()
+    helper = int(pidfile.read_text())
+    worker.call("echo", "echo")  # turn 2 answers, then the child exits; the helper keeps its pipes open
+    with pytest.raises(WorkerError):
+        worker.call("echo", "echo")
+    assert worker.readers_alive()  # the helper still holds stdout and stderr
+    worker.close()
+    assert not worker.readers_alive()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(helper, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("the helper outlived close()")

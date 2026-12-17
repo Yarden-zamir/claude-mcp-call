@@ -19,9 +19,10 @@ Live observations that shaped `engine.py`. Re-check them after each Claude Code 
   baseline of 2 (user message + trailing `role: "system"` message). No MCP server reconnects.
 - Requests can end with a `role: "system"` message; find the current turn by the last `role: "user"` message.
 - Fake usage of 0 tokens makes `total_cost_usd` exactly 0 on every `result` (1 token gave 6e-07).
-- The worker enforces this evidence on every turn: each model turn must reach the local fake server, every
-  `system:init` must carry `served_by_anthropic: false`, and every `result` (including `/clear`) must carry a
-  numeric `total_cost_usd` of 0. A violation, a failed turn or a dispatched call without a `tool_result` makes
+- The worker enforces this evidence on every turn: each model turn (warm-up, ping, refresh, call) carries a unique
+  `[turn <hex>]` marker that a local request's current user message must repeat, each turn and `/clear` must bring a
+  fresh `system:init` with `served_by_anthropic: false`, and every `result` (including `/clear`, which must also
+  have `subtype: success`) must carry a numeric `total_cost_usd` of 0. A violation, a failed turn or a dispatched call without a `tool_result` makes
   the worker BROKEN.
 
 ## Tool results
@@ -36,6 +37,22 @@ Live observations that shaped `engine.py`. Re-check them after each Claude Code 
   `<persisted-output>` text (or the inline image). `close()` removes the private folder and the slug folder when
   they are empty. With `cwd`, the slug is shared with other sessions in that project; folders present at start
   are excluded, but a concurrent session started later in the same project is not distinguishable.
+
+- MCP tool results over the token limit use a second format: `Error: result (N characters across 1 line) exceeds
+  maximum allowed tokens. Output has been saved to <path>.\nFormat: …`. The file holds the raw text (seen: 200,000
+  characters and 334,890 characters of JSON). Both formats go through the same ownership check.
+- Ownership is positive only for a worker without `cwd` (private folder, unique slug). With a shared project `cwd`,
+  other sessions and concurrent workers spill under the same slug, so the worker keeps the notice as it is.
+- When two MCP servers' tool names collide on one wire name (`echo/extra__hi` and `echo__extra/hi` both give
+  `mcp__echo__extra__hi`), Claude Code keeps one and drops the tool from the other server's `mcp_status` tool list.
+  The worker uses those lists to pick the owner and dispatches only to it; with no lists it rejects the call as
+  ambiguous.
+
+## Proxies
+
+- Profile `settings.json` `env` can set `HTTP(S)_PROXY` and blank `NO_PROXY`, which beats the process env. Without
+  `NO_PROXY`/`no_proxy` in the worker's `--settings` env, an isolated profile sent its model POSTs to a loopback
+  proxy and the turn never finished; with both forced there, the worker was READY in 0.89 s with 0 proxy hits.
 
 ## WebFetch
 
