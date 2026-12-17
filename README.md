@@ -1,8 +1,13 @@
 # claude-mcp-call
 
-Call tools of MCP servers and claude.ai connectors from scripts, through Claude Code, with no model call and no tokens.
+Call tools of MCP servers, claude.ai connectors, MCP resources and Claude Code built-ins from scripts, through
+Claude Code, with no model call and no tokens.
 
-It uses the connections that Claude Code already has: plugins, `claude mcp add` servers and claude.ai connectors with their logins.
+It uses the connections Claude Code already has: plugins, `claude mcp add` servers and claude.ai connectors with
+their logins. It never reads Claude Code credentials; it only drives the `claude` CLI.
+
+> v1.0 is in progress. This slice ships the engine (`Worker`), config, registry and `--verify`. The daemon,
+> `Client`, CLI, MCP proxy and `watch` follow.
 
 ## Install
 
@@ -14,81 +19,61 @@ Requires Python 3.15+ and [Claude Code](https://code.claude.com) on `PATH`, logg
 
 ## Use
 
-### Dynamic scripting in one live session (recommended for scripts)
-
-`Session` starts Claude Code **once** (~2–4 s), connects all MCP servers, and lets your script run sequential or parallel tool calls (~0.3–0.9 s each) with no real LLM:
-
 ```python
-from claude_mcp_call import Session
+from claude_mcp_call import Call, Worker
 
-with Session(deny=["claude.ai Slack"]) as mcp:
-    m365 = mcp.server("claude.ai Microsoft 365")
-    slack = mcp.server("plugin:slack:slack")
-
-    # Single dynamic calls (kwargs become the tool's JSON input)
-    me = m365.get_me()
-    channels = m365.teams_list_channels(teamId="<team id>")
-
-    # Hyphenated tool names work via call syntax: m365("some-tool", ...)
-    # Parallel batch in the same session:
-    posts, history = mcp.call_many([
-        m365.call("teams_list_channel_messages", teamId="<team id>", channelId="<ch id>", limit=25),
-        slack.call("slack_read_channel", channel_id="C0123456789", limit=100),
-    ])
-
-    # Binary images are exposed on Answer.images (Answer is a str subclass)
-    res = m365.read_resource(uri="file:///...")
-    for img in res.images:
-        print(img.media_type, len(img.data))
+with Worker() as w:                                   # one warm `claude -p` process, ~2-4 s to boot
+    print(w.call("plugin:slack:slack", "slack_read_user_profile"))
+    me, chans = w.call_many([
+        Call("claude.ai Microsoft 365", "get_me", {}),
+        Call("plugin:slack:slack", "slack_search_channels", {"query": "general"}),
+    ])                                                # parallel, in one turn
+    print(w.schema("claude.ai Microsoft 365", "get_me").input_schema)
+    print(w.list_resources())                         # ListMcpResourcesTool
+    for s in w.servers():
+        print(s.name, s.status)                       # connected / needs-auth / failed / pending
 ```
 
-- `mcp.call_each(calls)` returns `ToolFailed` in place of failed calls and keeps the other answers.
-- Large tool outputs (>50 KB) spilled by Claude Code to `<persisted-output>` are unwrapped automatically.
-- Runs with `--tools ""` (no Bash/Read/Edit) and `--no-session-persistence` (no session files left on disk).
+- `Worker(config_dir="~/.claude-work")` uses another Claude Code login. Without it, an inherited
+  `CLAUDE_CONFIG_DIR` is removed, so a parent session never picks the profile.
+- `Worker(cwd=...)` also loads that project's settings and `.mcp.json`. `chrome=True` adds Claude in Chrome.
+- `Worker(builtin_tools=["WebFetch"])` enables built-ins; WebFetch returns the page markdown at $0.
+- `call_each` returns `ToolFailed` in place of failed calls; its `reason` says how to fix it (for example the
+  exact `claude mcp login` command).
+- Images come back on `Answer.images` (lossless when Claude Code saved the original). Outputs that Claude Code
+  spills to `<persisted-output>` are read back in full.
+- History stays small: after 20 turns or 50 KB of payload the worker sends `/clear` (about 0.01 s, MCP servers
+  stay connected).
 
-### One-shot CLI and functions
-
-From the shell:
-
-```sh
-claude-mcp-call "claude.ai Microsoft 365" teams_list_channels '{"teamId": "<team id>"}'
-claude-mcp-call plugin:slack:slack slack_read_channel '{"channel_id": "C0123456789", "limit": 10}'
-```
-
-From Python (`uv add git+https://github.com/Yarden-zamir/claude-mcp-call`):
-
-```python
-from claude_mcp_call import Call, call, call_each, call_many
-
-channels = call("claude.ai Microsoft 365", "teams_list_channels", {"teamId": "<team id>"})
-teams, slack = call_many([
-    Call("claude.ai Microsoft 365", "teams_list_channels", {"teamId": "<team id>"}),
-    Call("plugin:slack:slack", "slack_list_user_channels", {"limit": 200}),
-])
-```
-
-`config_dir=` uses another Claude Code login folder (`CLAUDE_CONFIG_DIR`), with its own claude.ai connectors and MCP servers.
+Optional config: `~/.config/claude-mcp-call/config.json` (`profiles`, `default_profile`, `aliases`, `deny`,
+`read_only`, `watches`, with `${ENV_VAR}` expansion). Profiles are discovered from `~/.claude`, `~/.claude-*`
+and `$CLAUDE_CONFIG_DIR`.
 
 ## Prove that no model runs
 
 ```sh
 claude-mcp-call --verify
-claude-mcp-call --verify "<server>" <tool> '<json input>'
+claude-mcp-call --verify "<server>" <tool> '<json input>' [--profile ~/.claude-work]
 ```
 
 1. A local trap server takes the model API. A normal prompt must send its model request there.
-2. A one-shot hook session must send no model request.
-3. A `Session` connects over its own local `127.0.0.1` fake `/v1/messages` server.
+2. A `Worker` started from an environment that points at the trap and looks like a nested Claude Code session
+   must send 0 requests to the trap, report `served_by_anthropic: false` and cost $0.
+3. `/clear` must reset `messages[]` to its baseline without disconnecting any MCP server.
+4. With a server and tool, that tool must answer (and `ListMcpResourcesTool` too), with latencies.
 
 Run it again after each Claude Code update.
 
 ## How it works
 
-- **One-shot (`call` / `call_many` / `call_each`):** runs each tool in an `mcp_tool` hook on `UserPromptSubmit` with a guard hook that exits 2, `ANTHROPIC_BASE_URL=http://127.0.0.1:9`, and asserts `num_turns == 0` and `total_cost_usd == 0`.
-- **Live `Session`:** runs one `claude -p` process with `--tools ""`, `--no-session-persistence`, `"disableAllHooks": true`, and `ANTHROPIC_BASE_URL` pointing at an in-process `127.0.0.1` HTTP server that emits synthetic `tool_use` SSE responses driven by your Python script and reads `tool_result`s back. No model request ever leaves localhost.
+One `claude -p --input-format stream-json --output-format stream-json` process per worker, with
+`ANTHROPIC_BASE_URL` pointing at an in-process `127.0.0.1` fake `/v1/messages` server. Each turn is a user
+message with a per-process random sentinel; the fake server answers with synthetic `tool_use` blocks, Claude Code
+runs the tools and sends the `tool_result`s back, and the fake server ends the turn. Nothing in the package makes
+an outbound HTTP request.
 
 ## Limits
 
 - Managed (enterprise) settings can override `ANTHROPIC_BASE_URL`. `--verify` detects this.
-- One-shot hooks get only text (binary content gives `[resource]`); use `Session` for `Answer.images` and fast multi-step scripts.
-- When a plugin and a claude.ai connector point at the same server, Claude Code suppresses the plugin. Turn off the connector with `--deny "<connector name>"` or `deny=[...]`.
+- When a plugin and a claude.ai connector point at the same server, Claude Code suppresses the plugin. Turn off
+  the connector with `deny=[...]`; `Registry.denies()` computes it from enabled plugins.

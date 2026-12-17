@@ -1,0 +1,48 @@
+# Slice 1 findings (Claude Code 2.1.351, 2026-12-17)
+
+Live observations that shaped `engine.py`. Re-check them after each Claude Code update with `claude-mcp-call --verify`.
+
+## stream-json protocol
+
+- `system:init` is emitted again on **every** turn (and after `/clear`), with the current `mcp_servers[].status`
+  and `served_by_anthropic` (false when `ANTHROPIC_BASE_URL` points at the fake server).
+- MCP servers connect **lazily after the first turn** in stream-json mode. The first request often carries only
+  stdio servers; plugins and claude.ai connectors show `pending` for 1–15 s depending on the network.
+  `Worker` boots with cheap local turns plus the `mcp_status` control request until nothing is `pending` and
+  `connectorsPending` is false, bounded by `connect_timeout`.
+- Control request `{"type":"control_request","request_id":…,"request":{"subtype":"mcp_status"}}` returns
+  `mcpServers[]` with `status`, `source`, `transport`, `scope`, and per-tool `annotations.readOnly`.
+  Annotations are stripped from `tools[]` in `/v1/messages`, but `mcp_status` has them: Slice 3's `--read-only`
+  can use them as one input. `config` is also returned and may hold URLs/headers: never log it.
+- `/clear` as a user message gives a `conversation_reset` event, a new `system:init` and a `result` with
+  `local_command: "clear"`, `num_turns: 0`, in 0.01–0.16 s. The next request's `messages[]` is back to the
+  baseline of 2 (user message + trailing `role: "system"` message). No MCP server reconnects.
+- Requests can end with a `role: "system"` message; find the current turn by the last `role: "user"` message.
+- Fake usage of 0 tokens makes `total_cost_usd` exactly 0 on every `result` (1 token gave 6e-07).
+
+## Tool results
+
+- Large results (seen: 195 KB Bash output) arrive as `<persisted-output>` pointing at
+  `~/.claude/projects/<cwd slug>/<session>/tool-results/*.txt`; the file is read while the session lives.
+- A per-run random cwd left one empty `~/.claude/projects/<slug>` folder per worker, so workers without `cwd`
+  share `$XDG_CACHE_HOME/claude-mcp-call/workdir`.
+
+## WebFetch
+
+- The side request body is `"\nWeb page content:\n---\n{markdown}\n---\n\n{prompt}\n\nProvide a concise response…"`
+  without the sentinel. The fake server echoes the markdown, so `WebFetch` costs $0 and returns the page.
+
+## MCP prompts (`/mcp__<server>__<prompt>`)
+
+- None of the connected servers here (atuin, Slack plugin, Microsoft 365, claude_security, claude-in-chrome)
+  advertise MCP prompts: no `mcp__*` entries in `system:init.slash_commands` or `initialize.commands`.
+- An unknown `/mcp__atuin__nonexistent` is sent to the model API as literal text, without the sentinel, so the
+  fake server takes it as a side request: $0, `result: "ok"`. Real prompt expansion is untested.
+- To support prompts later: send `/mcp__srv__prompt args` as a raw user message and capture the expanded user
+  text in the fake server (it carries no sentinel, so mark the turn as "expect one prompt expansion").
+
+## Live latencies (this machine, this day)
+
+- Boot to READY: 1.98–3.55 s when the network is healthy; 17 s when Slack/connectors were slow.
+- Slack `slack_read_user_profile`: 0.34 s cold, 0.26 s warm. M365 `get_me`: 0.93–1.05 s.
+  `ListMcpResourcesTool`: 0.38–0.71 s first, 0.02 s warm. Empty turn (`ping`): 0.01 s.

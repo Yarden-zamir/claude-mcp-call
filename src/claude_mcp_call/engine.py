@@ -1,0 +1,1138 @@
+"""Layer 1: one warm Claude Code process driven over `stream-json`, with no real model call.
+
+`Worker` starts `claude -p --input-format stream-json --output-format stream-json` with `ANTHROPIC_BASE_URL`
+pointed at an in-process `127.0.0.1` fake `/v1/messages` server. Each turn sends one user message that carries a
+per-process random sentinel. The fake server answers that turn with synthetic `tool_use` blocks, Claude Code runs
+the MCP tools, sends the `tool_result`s back to the fake server, and the fake server ends the turn. Nothing in this
+module opens an outbound connection: the only HTTP code here is the loopback server.
+
+History stays small: after `clear_after_turns` turns or `clear_after_bytes` of payload, the worker sends `/clear`,
+which resets `messages[]` in place without reconnecting any MCP server.
+"""
+
+import base64
+import enum
+import http.server
+import json
+import mimetypes
+import os
+import secrets
+import shutil
+import string
+import subprocess
+import tempfile
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import NamedTuple, Self
+from urllib.parse import urlsplit
+
+__all__ = [
+    "Answer",
+    "Call",
+    "Image",
+    "ModelWasCalled",
+    "ServerInfo",
+    "ToolFailed",
+    "ToolSpec",
+    "Worker",
+    "WorkerError",
+    "WorkerState",
+    "build_command",
+    "build_settings",
+    "child_env",
+    "login_command",
+]
+
+MODEL_PATH = "/v1/messages"
+COUNT_TOKENS_PATH = "/v1/messages/count_tokens"
+FAKE_MODEL = "claude-haiku-4-5-20251001"
+RESOURCE_TOOLS = ("ListMcpResourcesTool", "ReadMcpResourceTool")
+TOOL_NAME_CHARS = frozenset(string.ascii_letters + string.digits + "_-")
+BLOCK_KEYS = frozenset({"type", "text", "source", "annotations", "cache_control"})
+WEBFETCH_MARKER = "\nWeb page content:\n---\n"
+WEBFETCH_INSTRUCTIONS = "\n\nProvide a concise response based only on the content above."
+CLEAR_AFTER_TURNS = 20
+CLEAR_AFTER_BYTES = 50_000
+
+# Turn off cloud providers that bypass ANTHROPIC_BASE_URL, plus non-essential background traffic.
+ISOLATION_ENV: dict[str, str] = {
+    "CLAUDE_CODE_USE_BEDROCK": "0",
+    "CLAUDE_CODE_USE_VERTEX": "0",
+    "CLAUDE_CODE_USE_FOUNDRY": "0",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "ENABLE_TOOL_SEARCH": "false",
+}
+# A parent Claude Code session exports these. A child that inherits them acts as a nested session
+# (shared messaging socket, session id, IDE port) or routes to the parent's profile, so they never pass through.
+NESTED_SESSION_VARS = frozenset({
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
+})
+# Every other CLAUDE_CODE_* and ANTHROPIC_* variable is dropped too, except these user-level settings.
+KEPT_PREFIXED_VARS = frozenset({
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_GIT_BASH_PATH",
+    "CLAUDE_CODE_TMPDIR",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+})
+SCRUBBED_PREFIXES = ("CLAUDE_CODE_", "CLAUDE_AGENT_SDK_", "ANTHROPIC_")
+
+type ToolInput = Mapping[str, object]
+type JSON = dict[str, object]
+
+
+# --- Public value types -----------------------------------------------------------------------------
+
+
+class Call(NamedTuple):
+    """One tool call. `server` is the name Claude Code shows (`claude mcp list`); `""` means a built-in tool."""
+
+    server: str
+    tool: str
+    input: ToolInput
+
+
+@dataclass(frozen=True, slots=True)
+class Image:
+    """An image returned by a tool (the original lossless file when Claude Code saved one)."""
+
+    media_type: str
+    data: bytes
+
+
+class Answer(str):
+    """Tool answer text (a normal `str`), with any returned images on `.images`."""
+
+    images: tuple[Image, ...]
+
+    def __new__(cls, text: str, images: tuple[Image, ...] = ()) -> Self:
+        obj = super().__new__(cls, text)
+        obj.images = images
+        return obj
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSpec:
+    """A tool as Claude Code offers it to the model: the full JSON schema of its input."""
+
+    server: str  # "" for a built-in tool
+    name: str
+    wire_name: str  # the name in `tools[]`, for example mcp__plugin_chat_chat__read_channel
+    description: str
+    input_schema: Mapping[str, object]
+    read_only: bool | None = None  # the server's readOnly annotation, when `mcp_status` reported one
+
+
+@dataclass(frozen=True, slots=True)
+class ServerInfo:
+    """One MCP server as Claude Code reports it: status is connected, needs-auth, failed, pending or disabled."""
+
+    name: str
+    status: str
+    source: str = ""
+    transport: str = ""
+    scope: str = ""
+    error: str = ""
+    read_only_tools: frozenset[str] = frozenset()
+
+
+class ModelWasCalled(RuntimeError):
+    """A real model request may have happened (a cost or a request outside the local fake server)."""
+
+
+class WorkerError(RuntimeError):
+    """The Claude Code process failed, timed out or broke the protocol. The worker is BROKEN."""
+
+
+class ToolFailed(RuntimeError):
+    """A tool call that failed. `reason` is the full text that Claude Code, the server or the worker gave."""
+
+    def __init__(self, call: Call, reason: str):
+        self.call = call
+        self.reason = reason
+        where = f"{call.server}/{call.tool}" if call.server else call.tool
+        super().__init__(f"{where} {json.dumps(dict(call.input), default=str)[:300]}: {reason[:500]}")
+
+
+class WorkerState(enum.StrEnum):
+    NEW = "new"
+    BOOTING = "booting"
+    READY = "ready"
+    IN_FLIGHT = "in-flight"
+    CLEARING = "clearing"
+    BROKEN = "broken"
+    CLOSED = "closed"
+
+
+# --- Pure helpers (launch contract) -----------------------------------------------------------------
+
+
+def child_env(base_url: str, config_dir: str | os.PathLike[str] | None, base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment of the child `claude`: nested-session variables scrubbed, `CLAUDE_CONFIG_DIR` set only
+    when a profile is chosen, the model API on loopback, and `NO_PROXY` covering loopback."""
+    source = os.environ if base is None else base
+    env: dict[str, str] = {}
+    for key, value in source.items():
+        if key in NESTED_SESSION_VARS:
+            continue
+        if key.startswith(SCRUBBED_PREFIXES) and key not in KEPT_PREFIXED_VARS:
+            continue
+        env[key] = value
+    raw_no_proxy = source.get("NO_PROXY") or source.get("no_proxy") or ""
+    parts = [p.strip() for p in raw_no_proxy.split(",") if p.strip()]
+    for host in ("127.0.0.1", "localhost"):
+        if host not in parts:
+            parts.append(host)
+    no_proxy = ",".join(parts)
+    env |= ISOLATION_ENV | {"ANTHROPIC_BASE_URL": base_url, "NO_PROXY": no_proxy, "no_proxy": no_proxy}
+    if config_dir:
+        env["CLAUDE_CONFIG_DIR"] = str(config_dir)
+    return env
+
+
+def build_settings(base_url: str, deny: Iterable[str] = (), *, webfetch: bool = False) -> JSON:
+    """The `--settings` file. Its `env` beats the process env and user settings; only managed settings rank higher.
+    Duplicate connectors are turned off with `deniedMcpServers` (never `allowedMcpServers`, which blocks plugins)."""
+    settings: JSON = {
+        "env": ISOLATION_ENV | {"ANTHROPIC_BASE_URL": base_url},
+        "disableAllHooks": True,
+        "deniedMcpServers": [{"serverName": name} for name in dict.fromkeys(deny)],
+    }
+    if webfetch:
+        settings["skipWebFetchPreflight"] = True
+    return settings
+
+
+def build_command(settings_path: str | os.PathLike[str], *, claude: Sequence[str] = ("claude",), chrome: bool = False,
+                  builtin_tools: Sequence[str] = (), project: bool = False, mcp_config: Sequence[str] = (),
+                  model: str = "haiku") -> list[str]:
+    tools = ",".join(dict.fromkeys([*RESOURCE_TOOLS, *builtin_tools]))
+    command = [
+        *claude, "-p",
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--model", model,
+        "--tools", tools,
+        "--system-prompt", "x",
+        "--setting-sources", "user,project,local" if project else "user",
+        "--chrome" if chrome else "--no-chrome",
+        "--no-session-persistence",
+        "--dangerously-skip-permissions",
+        "--settings", str(settings_path),
+    ]
+    for path in mcp_config:
+        command += ["--mcp-config", str(path)]
+    return command
+
+
+def sanitize_name(name: str) -> str:
+    """Claude Code's MCP tool naming: characters outside [A-Za-z0-9_-] become `_`."""
+    return "".join(ch if ch in TOOL_NAME_CHARS else "_" for ch in name)
+
+
+def wire_prefix(server: str) -> str:
+    return f"mcp__{sanitize_name(server)}__"
+
+
+def resolve_wire_name(call: Call, available: Iterable[str]) -> str | None:
+    names = set(available)
+    if not call.server:
+        return call.tool if call.tool in names else None
+    prefix = wire_prefix(call.server)
+    for candidate in (f"{prefix}{call.tool}", f"{prefix}{sanitize_name(call.tool)}"):
+        if candidate in names:
+            return candidate
+    return None
+
+
+def login_command(server: str, config_dir: str | os.PathLike[str] | None = None) -> str:
+    """The exact command that logs in to an MCP server or claude.ai connector in one profile."""
+    quoted = json.dumps(server) if any(c in server for c in " '\"$`\\") else server
+    prefix = f"CLAUDE_CONFIG_DIR={json.dumps(str(config_dir))} " if config_dir else ""
+    return f"{prefix}claude mcp login {quoted}"
+
+
+def unavailable_reason(call: Call, servers: Mapping[str, ServerInfo], tool_names: Iterable[str],
+                       config_dir: str | os.PathLike[str] | None = None, builtin_tools: Sequence[str] = ()) -> str:
+    """Why a call cannot run, phrased as the action that fixes it."""
+    if not call.server:
+        if call.tool in RESOURCE_TOOLS or call.tool in builtin_tools:
+            return f"built-in tool {call.tool!r} is not available in this Claude Code version"
+        return f"built-in tool {call.tool!r} is not enabled; start the worker with builtin_tools=[{call.tool!r}]"
+    info = servers.get(call.server)
+    if info is None:
+        known = ", ".join(sorted(servers)) or "none"
+        return f"MCP server {call.server!r} is not configured in this profile (servers: {known})"
+    match info.status:
+        case "needs-auth":
+            return f"MCP server {call.server!r} needs login: run `{login_command(call.server, config_dir)}`"
+        case "failed":
+            detail = f": {info.error}" if info.error else ""
+            return f"MCP server {call.server!r} failed to connect{detail}; check `claude mcp get {json.dumps(call.server)}`"
+        case "pending":
+            return f"MCP server {call.server!r} is still connecting"
+        case "disabled":
+            return f"MCP server {call.server!r} is disabled in this profile"
+    prefix = wire_prefix(call.server)
+    tools = sorted(n.removeprefix(prefix) for n in tool_names if n.startswith(prefix))
+    if not tools:
+        return f"MCP server {call.server!r} is {info.status} but offers no tools"
+    shown = ", ".join(tools[:25]) + (" ..." if len(tools) > 25 else "")
+    return f"MCP server {call.server!r} has no tool {call.tool!r} (tools: {shown})"
+
+
+# --- Fake model wire format -------------------------------------------------------------------------
+
+
+def _sse(events: Sequence[tuple[str, JSON]]) -> bytes:
+    return "".join(f"event: {event}\ndata: {json.dumps(data)}\n\n" for event, data in events).encode()
+
+
+def _usage() -> JSON:
+    # Zero tokens: Claude Code then reports total_cost_usd == 0 and never compacts.
+    return {"input_tokens": 0, "output_tokens": 0}
+
+
+def _message_start(msg_id: str) -> tuple[str, JSON]:
+    return ("message_start", {"type": "message_start", "message": {
+        "id": msg_id, "type": "message", "role": "assistant", "content": [], "model": FAKE_MODEL,
+        "stop_reason": None, "stop_sequence": None, "usage": _usage(),
+    }})
+
+
+def _message_end(stop_reason: str) -> list[tuple[str, JSON]]:
+    return [
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                           "usage": {"output_tokens": 0}}),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+
+
+def tool_use_sse(msg_id: str, calls: Sequence[tuple[str, str, str]]) -> bytes:
+    """`calls` holds (tool_use_id, wire name, JSON input text)."""
+    events = [_message_start(msg_id)]
+    for index, (call_id, wire_name, payload_json) in enumerate(calls):
+        events += [
+            ("content_block_start", {"type": "content_block_start", "index": index,
+                                     "content_block": {"type": "tool_use", "id": call_id, "name": wire_name, "input": {}}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": index,
+                                     "delta": {"type": "input_json_delta", "partial_json": payload_json}}),
+            ("content_block_stop", {"type": "content_block_stop", "index": index}),
+        ]
+    return _sse([*events, *_message_end("tool_use")])
+
+
+def text_sse(msg_id: str, text: str) -> bytes:
+    return _sse([
+        _message_start(msg_id),
+        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        *_message_end("end_turn"),
+    ])
+
+
+def text_json(msg_id: str, text: str) -> bytes:
+    return json.dumps({
+        "id": msg_id, "type": "message", "role": "assistant", "model": FAKE_MODEL,
+        "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "stop_sequence": None, "usage": _usage(),
+    }).encode()
+
+
+def message_texts(message: object) -> list[str]:
+    if not isinstance(message, dict):
+        return []
+    content = message.get("content")
+    if isinstance(content, str):
+        return [content]
+    if isinstance(content, list):
+        return [b["text"] for b in content if isinstance(b, dict) and isinstance(b.get("text"), str)]
+    return []
+
+
+def webfetch_markdown(text: str, prompt: str | None = None) -> str | None:
+    """The markdown that WebFetch converted locally, out of its side request to the model."""
+    start = text.find(WEBFETCH_MARKER)
+    if start < 0:
+        return None
+    start += len(WEBFETCH_MARKER)
+    if prompt is not None:
+        end = text.rfind(f"\n---\n\n{prompt}\n")
+        if end >= start:
+            return text[start:end]
+    limit = text.rfind(WEBFETCH_INSTRUCTIONS)
+    end = text.rfind("\n---\n\n", start, limit if limit >= 0 else len(text))
+    return text[start:end] if end >= start else text[start:]
+
+
+# --- Tool results -----------------------------------------------------------------------------------
+
+
+def _is_safe_path(path: Path, roots: Sequence[Path]) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return any(resolved.is_relative_to(root) for root in roots)
+
+
+def _is_content_blocks(parsed: object) -> bool:
+    """True only for a non-empty list of text/image content blocks, not an arbitrary JSON array."""
+    if not isinstance(parsed, list) or not parsed:
+        return False
+    for item in parsed:
+        if not isinstance(item, dict) or not set(item) <= BLOCK_KEYS:
+            return False
+        kind = item.get("type")
+        if kind == "text" and isinstance(item.get("text"), str):
+            continue
+        if kind == "image" and isinstance(item.get("source"), dict):
+            continue
+        return False
+    return True
+
+
+def unwrap_persisted(text: str, roots: Sequence[Path]) -> list[JSON] | None:
+    """Claude Code spills a large tool output to a file and sends `<persisted-output>` instead. Read the file
+    now, while it exists, restricted to Claude Code's own folders."""
+    if not text.startswith("<persisted-output>") or "Full output saved to: " not in text:
+        return None
+    raw_path = text.split("Full output saved to: ", 1)[1].partition("\n")[0].strip()
+    if not raw_path:
+        return None
+    saved = Path(raw_path)
+    if not _is_safe_path(saved, roots) or not saved.is_file():
+        return None
+    try:
+        raw = saved.read_text()
+    except OSError:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = None
+    if _is_content_blocks(parsed):
+        return list(parsed) if isinstance(parsed, list) else None
+    return [{"type": "text", "text": raw}]
+
+
+def _image(block: JSON, note: object, roots: Sequence[Path]) -> tuple[Image | None, bool]:
+    """An image block, preferring the lossless original when the next block is `[Image: source: <path>]`."""
+    source = block.get("source")
+    source = source if isinstance(source, dict) else {}
+    consumed = False
+    if isinstance(note, dict) and note.get("type") == "text" and isinstance(note.get("text"), str):
+        stripped = str(note["text"]).strip()
+        if stripped.startswith("[Image: source: ") and stripped.endswith("]"):
+            consumed = True
+            path = Path(stripped.removeprefix("[Image: source: ").removesuffix("]").strip())
+            if _is_safe_path(path, roots) and path.is_file():
+                try:
+                    guessed = mimetypes.guess_type(path.name)[0]
+                    media = guessed or str(source.get("media_type") or "application/octet-stream")
+                    return Image(media, path.read_bytes()), True
+                except OSError:
+                    pass
+    data = source.get("data")
+    if source.get("type") == "base64" and isinstance(data, str):
+        try:
+            return Image(str(source.get("media_type") or "image/png"), base64.b64decode(data, validate=True)), consumed
+        except ValueError:
+            return None, consumed
+    return None, consumed
+
+
+def parse_tool_result(call: Call, wire_name: str, block: Mapping[str, object], roots: Sequence[Path]) -> Answer | ToolFailed:
+    content = block.get("content")
+    if isinstance(content, str):
+        raw: list[JSON] = [{"type": "text", "text": content}]
+    elif isinstance(content, list):
+        raw = [item for item in content if isinstance(item, dict)]
+    else:
+        raw = []
+    blocks: list[JSON] = []
+    for item in raw:
+        text = item.get("text")
+        if item.get("type") == "text" and isinstance(text, str):
+            unwrapped = unwrap_persisted(text, roots)
+            if unwrapped is not None:
+                blocks.extend(unwrapped)
+                continue
+        blocks.append(item)
+    texts: list[str] = []
+    images: list[Image] = []
+    i = 0
+    while i < len(blocks):
+        item = blocks[i]
+        if item.get("type") == "image":
+            image, consumed = _image(item, blocks[i + 1] if i + 1 < len(blocks) else None, roots)
+            if image is not None:
+                images.append(image)
+            i += 2 if consumed else 1
+            continue
+        text = item.get("text")
+        if item.get("type") == "text" and isinstance(text, str):
+            texts.append(text)
+        i += 1
+    joined = "".join(texts)
+    if block.get("is_error"):
+        return ToolFailed(call, joined)
+    # Claude Code replaces empty MCP content with "(<wire name> completed with no output)".
+    if not images and joined == f"({wire_name} completed with no output)":
+        joined = ""
+    return Answer(joined, tuple(images))
+
+
+# --- The fake model: one conversation state machine --------------------------------------------------
+
+
+@dataclass
+class _Planned:
+    call_id: str
+    call: Call
+    payload: str
+
+
+@dataclass
+class Conversation:
+    """What the fake `/v1/messages` server knows. Thread-safe; `handle` is called from server threads.
+
+    A main request (one whose user text has `sentinel`) either carries `tool_result`s of pending calls (parse
+    them, end the turn) or starts a turn whose token has planned calls (answer with `tool_use`). Every other
+    request is a side request (WebFetch summaries, titles): it gets an immediate local text answer.
+    """
+
+    sentinel: str
+    roots: Sequence[Path] = ()
+    webfetch_echo: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    plans: dict[str, list[_Planned]] = field(default_factory=dict)
+    pending: dict[str, tuple[Call, str]] = field(default_factory=dict)
+    results: dict[str, Answer | ToolFailed] = field(default_factory=dict)
+    unresolved: dict[str, Call] = field(default_factory=dict)
+    raw_tools: dict[str, JSON] = field(default_factory=dict)
+    tool_names: frozenset[str] = frozenset()
+    message_counts: list[int] = field(default_factory=list)
+    main_requests: int = 0
+    side_requests: int = 0
+    webfetch_echoes: int = 0
+    _counter: int = 0
+
+    def plan(self, token: str, calls: Sequence[_Planned]) -> None:
+        with self.lock:
+            self.plans[token] = list(calls)
+
+    def take(self, call_ids: Iterable[str]) -> dict[str, Answer | ToolFailed | Call | None]:
+        """Remove and return the outcome of each call: an answer, a failure, the Call when it was not resolvable,
+        or None when Claude Code sent no result."""
+        with self.lock:
+            out: dict[str, Answer | ToolFailed | Call | None] = {}
+            for call_id in call_ids:
+                if call_id in self.results:
+                    out[call_id] = self.results.pop(call_id)
+                elif call_id in self.unresolved:
+                    out[call_id] = self.unresolved.pop(call_id)
+                else:
+                    out[call_id] = None
+                self.pending.pop(call_id, None)
+            self.plans = {t: p for t, p in self.plans.items() if not any(x.call_id in out for x in p)}
+            return out
+
+    def is_main(self, body: Mapping[str, object]) -> bool:
+        messages = body.get("messages")
+        if not isinstance(messages, list):
+            return False
+        return any(self.sentinel in text for m in messages if isinstance(m, dict) and m.get("role") == "user"
+                   for text in message_texts(m))
+
+    def handle(self, path: str, raw: bytes) -> tuple[int, str, bytes]:
+        route = urlsplit(path).path
+        if route == COUNT_TOKENS_PATH:
+            return 200, "application/json", b'{"input_tokens":0}'
+        if route != MODEL_PATH:
+            return 404, "text/plain", b"not found"
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            return 400, "text/plain", b"bad json"
+        if not isinstance(body, dict):
+            return 400, "text/plain", b"bad body"
+        stream = bool(body.get("stream"))
+        with self.lock:
+            self._counter += 1
+            msg_id = f"msg_cmcp_{self._counter}"
+            if not self.is_main(body):
+                self.side_requests += 1
+                reply = "ok"
+                if self.webfetch_echo:
+                    raw_messages = body.get("messages")
+                    text = "\n".join(t for m in (raw_messages if isinstance(raw_messages, list) else []) for t in message_texts(m))
+                    markdown = webfetch_markdown(text, self._webfetch_prompt())
+                    if markdown is not None:
+                        self.webfetch_echoes += 1
+                        reply = markdown
+                return 200, ("text/event-stream" if stream else "application/json"), (
+                    text_sse(msg_id, reply) if stream else text_json(msg_id, reply))
+            self.main_requests += 1
+            return 200, "text/event-stream" if stream else "application/json", self._main(body, msg_id, stream)
+
+    def _webfetch_prompt(self) -> str | None:
+        prompts = [c.input.get("prompt") for c, wire in self.pending.values() if wire == "WebFetch"]
+        return prompts[0] if len(prompts) == 1 and isinstance(prompts[0], str) else None
+
+    def _main(self, body: JSON, msg_id: str, stream: bool) -> bytes:
+        tools = body.get("tools")
+        if isinstance(tools, list):
+            self.raw_tools = {str(t["name"]): t for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)}
+            self.tool_names = frozenset(self.raw_tools)
+        raw_messages = body.get("messages")
+        messages = [m for m in raw_messages if isinstance(m, dict)] if isinstance(raw_messages, list) else []
+        self.message_counts.append(len(messages))
+        # Parse tool_results here, while Claude Code is alive and any spilled or image files exist on disk.
+        for message in messages:
+            content = message.get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    call_id = str(block.get("tool_use_id", ""))
+                    if call_id in self.pending:
+                        call, wire = self.pending.pop(call_id)
+                        self.results[call_id] = parse_tool_result(call, wire, block, self.roots)
+        last_user = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+        content = None if last_user is None else last_user.get("content")
+        has_results = isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+        if not has_results and last_user is not None:
+            text = "\n".join(message_texts(last_user))
+            token = next((t for t in self.plans if t in text), None)
+            if token is not None:
+                wire_calls: list[tuple[str, str, str]] = []
+                for planned in self.plans.pop(token):
+                    wire = resolve_wire_name(planned.call, self.tool_names)
+                    if wire is None:
+                        self.unresolved[planned.call_id] = planned.call
+                        continue
+                    self.pending[planned.call_id] = (planned.call, wire)
+                    wire_calls.append((planned.call_id, wire, planned.payload))
+                if wire_calls:
+                    return tool_use_sse(msg_id, wire_calls) if stream else _tool_use_json(msg_id, wire_calls)
+        return text_sse(msg_id, "ok") if stream else text_json(msg_id, "ok")
+
+
+def _tool_use_json(msg_id: str, calls: Sequence[tuple[str, str, str]]) -> bytes:
+    content = [{"type": "tool_use", "id": cid, "name": name, "input": json.loads(payload)} for cid, name, payload in calls]
+    return json.dumps({"id": msg_id, "type": "message", "role": "assistant", "model": FAKE_MODEL, "content": content,
+                       "stop_reason": "tool_use", "stop_sequence": None, "usage": _usage()}).encode()
+
+
+class _LoopbackServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+
+
+class FakeModelServer:
+    """`127.0.0.1`-only HTTP server that answers `/v1/messages` from a `Conversation`."""
+
+    def __init__(self, conversation: Conversation):
+        self.conversation = conversation
+        convo = conversation
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+                self._send(*convo.handle(self.path, raw))
+
+            def do_GET(self) -> None:
+                self._send(404, "text/plain", b"not found")
+
+            def _send(self, code: int, content_type: str, payload: bytes) -> None:
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        self._server = _LoopbackServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, name="cmcp-fake-model", daemon=True)
+        self._thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self._server.server_port}"
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def neutral_cwd(env: Mapping[str, str] | None = None) -> Path:
+    """An empty, stable working folder for workers without `cwd`: no project settings or CLAUDE.md load from it,
+    and every such worker shares one `~/.claude/projects/<folder>` entry instead of leaving one per run."""
+    source = os.environ if env is None else env
+    cache = Path(source["XDG_CACHE_HOME"]) if source.get("XDG_CACHE_HOME") else Path.home() / ".cache"
+    folder = cache / "claude-mcp-call" / "workdir"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return folder
+
+
+# --- Worker -----------------------------------------------------------------------------------------
+
+
+def _server_info(raw: Mapping[str, object]) -> ServerInfo:
+    tools = raw.get("tools")
+    read_only: set[str] = set()
+    if isinstance(tools, list):
+        for tool in tools:
+            if isinstance(tool, dict) and isinstance(tool.get("name"), str):
+                annotations = tool.get("annotations")
+                if isinstance(annotations, dict) and annotations.get("readOnly") is True:
+                    read_only.add(str(tool["name"]))
+    error = raw.get("error")
+    return ServerInfo(
+        name=str(raw.get("name", "")), status=str(raw.get("status", "")), source=str(raw.get("source") or ""),
+        transport=str(raw.get("transport") or ""), scope=str(raw.get("scope") or ""),
+        error=error if isinstance(error, str) else "", read_only_tools=frozenset(read_only),
+    )
+
+
+class Worker:
+    """One warm `claude -p` process in `stream-json` mode, behind a local fake model. Not reentrant: turns run one
+    at a time; the calls of one turn run in parallel inside Claude Code.
+
+    `config_dir` picks the Claude Code profile (`CLAUDE_CONFIG_DIR`); None scrubs any inherited value and uses
+    `~/.claude`. `cwd` loads project settings and `.mcp.json` from that folder. `builtin_tools` enables Claude
+    Code built-ins such as `WebFetch` (answered locally at $0). `deny` turns off MCP servers by name.
+    """
+
+    def __init__(self, *, config_dir: str | os.PathLike[str] | None = None, cwd: str | os.PathLike[str] | None = None,
+                 chrome: bool = False, builtin_tools: Sequence[str] = (), deny: Sequence[str] = (),
+                 mcp_config: Sequence[str] = (), timeout: float = 120.0, connect_timeout: float = 30.0,
+                 clear_after_turns: int = CLEAR_AFTER_TURNS, clear_after_bytes: int = CLEAR_AFTER_BYTES,
+                 claude: Sequence[str] = ("claude",), env: Mapping[str, str] | None = None):
+        self.config_dir = Path(config_dir).expanduser() if config_dir else None
+        self.cwd = Path(cwd).expanduser() if cwd else None
+        self.chrome = chrome
+        self.builtin_tools = tuple(builtin_tools)
+        self.deny = tuple(deny)
+        self.mcp_config = tuple(str(p) for p in mcp_config)
+        self.timeout = timeout
+        self.connect_timeout = connect_timeout
+        self.clear_after_turns = clear_after_turns
+        self.clear_after_bytes = clear_after_bytes
+        self.claude = tuple(claude)
+        self._base_env = env
+        self.state = WorkerState.NEW
+        self.sentinel = f"claude-mcp-call:{secrets.token_hex(12)}"
+        self.turns = 0
+        self.calls_made = 0
+        self.clears = 0
+        self.resets = 0
+        self.turns_since_clear = 0
+        self.bytes_since_clear = 0
+        self.boot_seconds = 0.0
+        self.last_clear_seconds = 0.0
+        self.served_by_anthropic: bool | None = None
+        self.claude_code_version = ""
+        self.costs: list[float] = []
+        self.slash_commands: tuple[str, ...] = ()
+        self._init_tools: tuple[str, ...] = ()
+        self._init_servers: dict[str, ServerInfo] = {}
+        self._status_servers: dict[str, ServerInfo] = {}
+        self._connectors_pending = False
+        self._lock = threading.RLock()
+        self._cv = threading.Condition()
+        self._results: list[JSON] = []
+        self._controls: dict[str, JSON] = {}
+        self._control_counter = 0
+        self._call_counter = 0
+        self._stderr: deque[str] = deque(maxlen=200)
+        self._proc: subprocess.Popen[str] | None = None
+        self._server: FakeModelServer | None = None
+        self._settings_path: Path | None = None
+        self._tmp: tempfile.TemporaryDirectory[str] | None = None
+        self.conversation = Conversation(self.sentinel, webfetch_echo="WebFetch" in self.builtin_tools)
+
+    # -- lifecycle --
+
+    def __enter__(self) -> Self:
+        self.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def start(self) -> Self:
+        if self.state is not WorkerState.NEW:
+            raise WorkerError(f"worker already {self.state}")
+        self.state = WorkerState.BOOTING
+        started = time.monotonic()
+        try:
+            self._tmp = tempfile.TemporaryDirectory(prefix="claude-mcp-call-")
+            roots = [Path(self._tmp.name).resolve(), Path(tempfile.gettempdir()).resolve(),
+                     (self.config_dir or Path.home() / ".claude").resolve() / "projects"]
+            base = os.environ if self._base_env is None else self._base_env
+            if base.get("CLAUDE_CODE_TMPDIR"):
+                roots.append(Path(base["CLAUDE_CODE_TMPDIR"]).resolve())
+            self.conversation.roots = tuple(roots)
+            self._server = FakeModelServer(self.conversation)
+            fd, settings_path = tempfile.mkstemp(prefix="settings-", suffix=".json", dir=self._tmp.name)
+            self._settings_path = Path(settings_path)
+            with os.fdopen(fd, "w") as file:
+                json.dump(build_settings(self._server.url, self.deny, webfetch="WebFetch" in self.builtin_tools), file)
+            command = build_command(self._settings_path, claude=self.claude, chrome=self.chrome,
+                                    builtin_tools=self.builtin_tools, project=self.cwd is not None, mcp_config=self.mcp_config)
+            self._proc = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+                cwd=self.cwd or neutral_cwd(base), env=child_env(self._server.url, self.config_dir, self._base_env),
+            )
+            threading.Thread(target=self._read_stdout, name="cmcp-stdout", daemon=True).start()
+            threading.Thread(target=self._read_stderr, name="cmcp-stderr", daemon=True).start()
+            self._turn("warm")
+            self._settle(None)
+            self._clear()
+            self.state = WorkerState.READY
+            self.boot_seconds = time.monotonic() - started
+            return self
+        except BaseException:
+            self.state = WorkerState.BROKEN
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self.state is WorkerState.CLOSED:
+            return
+        proc = self._proc
+        try:
+            if proc is not None:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+        finally:
+            self._proc = None
+            if self._server is not None:
+                self._server.close()
+                self._server = None
+            if self._tmp is not None:
+                shutil.rmtree(self._tmp.name, ignore_errors=True)
+                self._tmp = None
+            self._settings_path = None
+            self.state = WorkerState.CLOSED
+            with self._cv:
+                self._cv.notify_all()
+
+    # -- stream-json I/O --
+
+    def _read_stdout(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        for line in proc.stdout:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                self._on_event(event)
+        with self._cv:
+            self._cv.notify_all()
+
+    def _read_stderr(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stderr is None:
+            return
+        for line in proc.stderr:
+            self._stderr.append(line)
+
+    def _on_event(self, event: JSON) -> None:
+        kind = event.get("type")
+        with self._cv:
+            if kind == "system" and event.get("subtype") == "init":
+                servers = event.get("mcp_servers")
+                if isinstance(servers, list):
+                    self._init_servers = {s.name: s for s in (_server_info(x) for x in servers if isinstance(x, dict))}
+                tools = event.get("tools")
+                if isinstance(tools, list):
+                    self._init_tools = tuple(str(t) for t in tools)
+                commands = event.get("slash_commands")
+                if isinstance(commands, list):
+                    self.slash_commands = tuple(str(c) for c in commands)
+                served = event.get("served_by_anthropic")
+                if isinstance(served, bool):
+                    self.served_by_anthropic = served if self.served_by_anthropic is None else self.served_by_anthropic or served
+                self.claude_code_version = str(event.get("claude_code_version") or self.claude_code_version)
+            elif kind == "result":
+                cost = event.get("total_cost_usd")
+                if isinstance(cost, int | float):
+                    self.costs.append(float(cost))
+                self._results.append(event)
+            elif kind == "control_response":
+                response = event.get("response")
+                if isinstance(response, dict):
+                    self._controls[str(response.get("request_id", ""))] = response
+            elif kind == "conversation_reset":
+                self.resets += 1
+            self._cv.notify_all()
+
+    def _write(self, message: JSON) -> None:
+        proc = self._proc
+        if proc is None or proc.stdin is None:
+            raise WorkerError("worker is not running")
+        try:
+            proc.stdin.write(json.dumps(message) + "\n")
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            self.state = WorkerState.BROKEN
+            raise WorkerError(f"claude stdin closed: {self._stderr_tail()}") from exc
+
+    def _stderr_tail(self) -> str:
+        return "".join(self._stderr)[-800:].strip()
+
+    def _wait(self, predicate: Callable[[], bool], what: str, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        with self._cv:
+            while not predicate():
+                proc = self._proc
+                if proc is None or proc.poll() is not None:
+                    self.state = WorkerState.BROKEN
+                    code = None if proc is None else proc.returncode
+                    raise WorkerError(f"claude exited during {what} (code {code}): {self._stderr_tail()}")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.state = WorkerState.BROKEN
+                    raise WorkerError(f"claude did not finish {what} within {timeout:.0f} s")
+                self._cv.wait(min(remaining, 0.25))
+
+    def _turn(self, text: str, timeout: float | None = None) -> JSON:
+        with self._cv:
+            seen = len(self._results)
+        self._write({"type": "user", "message": {"role": "user", "content": f"{self.sentinel} {text}"}})
+        self._wait(lambda: len(self._results) > seen, "a turn", timeout or self.timeout)
+        with self._cv:
+            result = self._results[seen]
+        self.turns += 1
+        self.turns_since_clear += 1
+        if result.get("is_error") and result.get("subtype") != "success":
+            raise WorkerError(f"turn failed: {json.dumps(result)[:500]}")
+        return result
+
+    def control(self, subtype: str, timeout: float = 15.0, **fields: object) -> JSON:
+        """Send one stream-json control request (for example `mcp_status`) and return its response."""
+        with self._lock:
+            self._control_counter += 1
+            request_id = f"cmcp-ctl-{self._control_counter}"
+        self._write({"type": "control_request", "request_id": request_id, "request": {"subtype": subtype, **fields}})
+        self._wait(lambda: request_id in self._controls, f"control {subtype}", timeout)
+        with self._cv:
+            response = self._controls.pop(request_id)
+        if response.get("subtype") != "success":
+            raise WorkerError(f"control {subtype} failed: {json.dumps(response)[:500]}")
+        inner = response.get("response")
+        return inner if isinstance(inner, dict) else {}
+
+    def mcp_status(self) -> list[ServerInfo]:
+        """Live MCP status from Claude Code (`connected`, `needs-auth`, `failed`, `pending`), with readOnly annotations."""
+        status = self.control("mcp_status")
+        servers = status.get("mcpServers")
+        infos = [_server_info(s) for s in servers if isinstance(s, dict)] if isinstance(servers, list) else []
+        with self._cv:
+            self._status_servers = {s.name: s for s in infos}
+            self._connectors_pending = bool(status.get("connectorsPending"))
+        return infos
+
+    def _settle(self, names: Iterable[str] | None) -> None:
+        """Run cheap local turns until the named servers (all when None) stop `pending` and claude.ai connectors
+        are listed, or until `connect_timeout`. Claude Code connects servers lazily after the first turn."""
+        wanted = None if names is None else set(names)
+        deadline = time.monotonic() + self.connect_timeout
+        while True:
+            infos = {s.name: s for s in self.mcp_status()}
+            infos |= {n: s for n, s in self._init_servers.items() if n not in infos}
+            relevant = infos.values() if wanted is None else [infos[n] for n in wanted if n in infos]
+            waiting = any(s.status == "pending" for s in relevant) or (
+                self._connectors_pending and (wanted is None or bool(wanted - set(infos))))
+            if not waiting or time.monotonic() >= deadline:
+                return
+            time.sleep(0.25)
+            self._turn("warm")
+
+    def _clear(self) -> None:
+        state = self.state
+        self.state = WorkerState.CLEARING
+        started = time.monotonic()
+        with self._cv:
+            seen = len(self._results)
+            resets = self.resets
+        self._write({"type": "user", "message": {"role": "user", "content": "/clear"}})
+        self._wait(lambda: len(self._results) > seen and self.resets > resets, "/clear", self.timeout)
+        with self._cv:
+            result = self._results[seen]
+        if result.get("is_error"):
+            self.state = WorkerState.BROKEN
+            raise WorkerError(f"/clear failed: {json.dumps(result)[:500]}")
+        self.clears += 1
+        self.turns_since_clear = 0
+        self.bytes_since_clear = 0
+        self.last_clear_seconds = time.monotonic() - started
+        self.state = state
+
+    def clear(self) -> float:
+        """Reset the conversation in place with `/clear` (MCP servers stay connected). Return the seconds it took."""
+        with self._lock:
+            self._require_ready()
+            self._clear()
+            return self.last_clear_seconds
+
+    def ping(self) -> float:
+        """Run one empty local turn (no tool call). Return the seconds it took."""
+        with self._lock:
+            self._require_ready()
+            started = time.monotonic()
+            self._turn("ping")
+            return time.monotonic() - started
+
+    def _require_ready(self) -> None:
+        if self.state is not WorkerState.READY:
+            raise WorkerError(f"worker is {self.state}; start a new Worker")
+
+    # -- discovery --
+
+    def servers(self) -> list[ServerInfo]:
+        """Every MCP server of this profile with its last known status."""
+        with self._cv:
+            merged = dict(self._init_servers) | self._status_servers
+        return [merged[name] for name in sorted(merged)]
+
+    def tool_specs(self, server: str | None = None) -> list[ToolSpec]:
+        """Full input schemas of the tools Claude Code offered in the last turn (MCP tools and enabled built-ins)."""
+        with self.conversation.lock:
+            raw_tools = dict(self.conversation.raw_tools)
+        with self._cv:
+            server_names = sorted(set(self._init_servers) | set(self._status_servers), key=len, reverse=True)
+            infos = dict(self._init_servers) | self._status_servers
+        specs: list[ToolSpec] = []
+        for wire, raw in sorted(raw_tools.items()):
+            owner = next((n for n in server_names if wire.startswith(wire_prefix(n))), None)
+            if owner is None and wire.startswith("mcp__"):
+                continue
+            name = wire.removeprefix(wire_prefix(owner)) if owner else wire
+            if server is not None and (owner or "") != server:
+                continue
+            schema = raw.get("input_schema")
+            read_only = None
+            if owner and infos.get(owner) and infos[owner].read_only_tools:
+                read_only = name in infos[owner].read_only_tools
+            specs.append(ToolSpec(owner or "", name, wire, str(raw.get("description") or ""),
+                                  schema if isinstance(schema, dict) else {}, read_only))
+        return specs
+
+    def schema(self, server: str, tool: str) -> ToolSpec | None:
+        return next((s for s in self.tool_specs(server) if s.name in (tool, sanitize_name(tool))), None)
+
+    # -- calls --
+
+    def call_each(self, calls: Sequence[Call]) -> list[Answer | ToolFailed]:
+        """Run `calls` in parallel in one turn. A failed call gives a ToolFailed in its place."""
+        if not calls:
+            return []
+        with self._lock:
+            self._require_ready()
+            planned: list[_Planned] = []
+            for c in calls:
+                self._call_counter += 1
+                # Serialize on the caller's thread so a non-JSON input fails now instead of inside the turn.
+                planned.append(_Planned(f"toolu_cmcp_{self._call_counter}", c, json.dumps(dict(c.input))))
+            pending = {c.server for c in calls if c.server and self._status(c.server) in ("pending", None)}
+            if pending:
+                self._settle(pending)
+            token = f"[turn {secrets.token_hex(6)}]"
+            self.conversation.plan(token, planned)
+            self.state = WorkerState.IN_FLIGHT
+            try:
+                self._turn(token)
+            finally:
+                outcomes = self.conversation.take(p.call_id for p in planned)
+                if self.state is WorkerState.IN_FLIGHT:
+                    self.state = WorkerState.READY
+            answers: list[Answer | ToolFailed] = []
+            with self._cv:
+                infos = dict(self._init_servers) | self._status_servers
+            names = self.conversation.tool_names
+            for p in planned:
+                outcome = outcomes[p.call_id]
+                if isinstance(outcome, Answer | ToolFailed):
+                    answers.append(outcome)
+                elif isinstance(outcome, Call):
+                    answers.append(ToolFailed(p.call, unavailable_reason(p.call, infos, names, self.config_dir, self.builtin_tools)))
+                else:
+                    answers.append(ToolFailed(p.call, "Claude Code returned no tool_result for this call"))
+            self.calls_made += len(planned)
+            self.bytes_since_clear += sum(len(p.payload) for p in planned) + sum(
+                len(a) + sum(len(i.data) for i in a.images) if isinstance(a, Answer) else len(a.reason) for a in answers)
+            if self.turns_since_clear >= self.clear_after_turns or self.bytes_since_clear > self.clear_after_bytes:
+                self._clear()
+            return answers
+
+    def _status(self, server: str) -> str | None:
+        with self._cv:
+            info = self._status_servers.get(server) or self._init_servers.get(server)
+        return info.status if info else None
+
+    def call_many(self, calls: Sequence[Call]) -> list[Answer]:
+        """Run `calls` in parallel in one turn. Raises the first ToolFailed."""
+        out: list[Answer] = []
+        for answer in self.call_each(calls):
+            if isinstance(answer, ToolFailed):
+                raise answer
+            out.append(answer)
+        return out
+
+    def call(self, server: str, tool: str, input: ToolInput | None = None) -> Answer:
+        return self.call_many([Call(server, tool, input or {})])[0]
+
+    def builtin(self, tool: str, input: ToolInput | None = None) -> Answer:
+        """Call a Claude Code built-in tool (it must be in `builtin_tools`, except the MCP resource tools)."""
+        return self.call("", tool, input)
+
+    def list_resources(self, server: str | None = None) -> Answer:
+        return self.builtin("ListMcpResourcesTool", {"server": server} if server else {})
+
+    def read_resource(self, server: str, uri: str) -> Answer:
+        return self.builtin("ReadMcpResourceTool", {"server": server, "uri": uri})
+
+    def stats(self) -> dict[str, object]:
+        convo = self.conversation
+        return {
+            "state": str(self.state), "turns": self.turns, "calls": self.calls_made, "clears": self.clears,
+            "boot_seconds": round(self.boot_seconds, 3), "last_clear_seconds": round(self.last_clear_seconds, 3),
+            "main_requests": convo.main_requests, "side_requests": convo.side_requests,
+            "webfetch_echoes": convo.webfetch_echoes, "message_counts": list(convo.message_counts[-5:]),
+            "served_by_anthropic": self.served_by_anthropic, "total_cost_usd": max(self.costs, default=0.0),
+            "claude_code_version": self.claude_code_version,
+        }

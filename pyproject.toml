@@ -1,7 +1,7 @@
 [project]
 name = "claude-mcp-call"
-version = "0.5.1"
-description = "Call MCP tools and claude.ai connectors through Claude Code, with no model call"
+version = "1.0.0.dev0"
+description = "Call MCP tools, resources and claude.ai connectors through Claude Code, with no model call"
 readme = "README.md"
 license = "MIT"
 authors = [
@@ -13,6 +13,25 @@ dependencies = []
 [project.scripts]
 claude-mcp-call = "claude_mcp_call:main"
 
+[dependency-groups]
+dev = ["pytest>=9"]
+
 [build-system]
 requires = ["uv_build>=0.13.9,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = ["live: needs a logged-in Claude Code (run with CMCP_LIVE=1)"]
+
+[tool.ruff]
+line-length = 140
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "RUF", "SIM", "PL"]
+ignore = ["PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR2004", "PLW0603", "PLC0415"]
+
+[tool.ty.environment]
+python-version = "3.15"
