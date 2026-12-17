@@ -79,9 +79,11 @@ def test_routing_across_profiles_and_diagnostics() -> None:
 def test_diagnose_messages() -> None:
     assert diagnose(ServerInfo("a", "connected")) is None
     assert diagnose(ServerInfo("x y", "needs-auth"), WORK) == (
-        "x y in profile 'work' needs login: run `CLAUDE_CONFIG_DIR=\"/p/.claude-work\" claude mcp login \"x y\"`")
-    failed = diagnose(ServerInfo("a", "failed", error="HTTP 410"))
-    assert failed is not None and "HTTP 410" in failed and "claude mcp get" in failed
+        "x y in profile 'work' needs login: run `CLAUDE_CONFIG_DIR=/p/.claude-work claude mcp login 'x y'`")
+    spaced = Profile("odd", Path("/p/my profile"), "config")
+    failed = diagnose(ServerInfo("a$b", "failed", error="HTTP 410"), spaced)
+    assert failed is not None and "HTTP 410" in failed
+    assert "`CLAUDE_CONFIG_DIR='/p/my profile' claude mcp get 'a$b'`" in failed
     pending = diagnose(ServerInfo("a", "pending"))
     assert pending is not None and "connect_timeout" in pending
 
@@ -99,3 +101,25 @@ def test_add_replaces_a_profile() -> None:
     reg.add(DEFAULT, [ServerInfo("a", "connected")])
     reg.add(DEFAULT, [ServerInfo("b", "connected")])
     assert [e.name for e in reg.entries()] == ["b"]
+
+
+def test_advertised_slugs_round_trip_over_exact_names() -> None:
+    reg = Registry()
+    reg.add(DEFAULT, [ServerInfo("plugin:chat:chat", "connected", "plugin"), ServerInfo("chat", "connected", "user"),
+                      ServerInfo("claude.ai Chat", "connected", "claudeai")])
+    slugs = reg.slugs()
+    assert slugs == {"plugin:chat:chat": "chat", "chat": "chat-user", "claude.ai Chat": "chat-claudeai"}
+    for name, slug in slugs.items():
+        assert reg.resolve(slug).name == name
+    assert reg.resolve("plugin:chat:chat").name == "plugin:chat:chat"
+    assert reg.resolve("claude.ai Chat").name == "claude.ai Chat"
+
+
+def test_aliases_beat_slugs_and_may_target_a_slug() -> None:
+    reg = Registry(Config(aliases={"chat": "chat-user", "c": "claude.ai Chat", "dead": "ghost"}))
+    reg.add(DEFAULT, [ServerInfo("plugin:chat:chat", "connected", "plugin"), ServerInfo("chat", "connected", "user"),
+                      ServerInfo("claude.ai Chat", "connected", "claudeai")])
+    assert reg.resolve("chat").name == "chat"
+    assert reg.resolve("c").name == "claude.ai Chat"
+    with pytest.raises(RegistryError, match="unknown server 'dead'"):
+        reg.resolve("dead")

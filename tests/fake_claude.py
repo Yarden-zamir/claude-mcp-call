@@ -1,23 +1,37 @@
 """A stand-in for `claude -p` that speaks the stream-json protocol against ANTHROPIC_BASE_URL (loopback only).
 
 MCP servers it pretends to have:
-- `echo` (connected): echo, image, lossless, big, fail, empty
+- `echo` (connected): echo, image, lossless, big, outside, fail, empty, drop, turnfail
 - `locked` (needs-auth)
 - `slow` (pending for FAKE_PENDING_TURNS turns, then connected with tool `hi`)
 - `claude.ai Echo` (claudeai connector, connected): echo
+
+Spilled outputs and original images go under `$CLAUDE_CONFIG_DIR/projects/<cwd slug>/<conversation>/tool-results/`,
+like Claude Code; `outside` writes to the system temp folder instead.
+
+Knobs (environment): FAKE_PENDING_TURNS, FAKE_STATUS_AHEAD (status says `slow` connected one turn before its
+tools appear), FAKE_EXIT_AFTER_TURNS, and from turn FAKE_BAD_FROM (default 1): FAKE_SERVED (`true` or
+`missing`), FAKE_COST (a number or `missing`), FAKE_SKIP_MODEL (finish turns without a model request).
 """
 
 import base64
 import contextlib
 import json
 import os
+import re
 import sys
 import tempfile
 import urllib.request
+import uuid
 from pathlib import Path
 
 PENDING_TURNS = int(os.environ.get("FAKE_PENDING_TURNS", "0"))
+STATUS_AHEAD = os.environ.get("FAKE_STATUS_AHEAD") == "1"
 EXIT_AFTER = int(os.environ.get("FAKE_EXIT_AFTER_TURNS", "0"))
+BAD_FROM = int(os.environ.get("FAKE_BAD_FROM", "1"))
+SERVED = os.environ.get("FAKE_SERVED", "false")
+COST = os.environ.get("FAKE_COST", "")
+SKIP_MODEL = os.environ.get("FAKE_SKIP_MODEL") == "1"
 TMP = Path(tempfile.gettempdir())
 SCHEMA = {"type": "object", "properties": {"text": {"type": "string"}}}
 
@@ -68,31 +82,61 @@ class Fake:
         self.turn = 0
         self.history: list[dict] = []
         self.cost = 0.0
+        self.session = str(uuid.uuid4())
+        self.conversation = str(uuid.uuid4())  # like Claude Code: names the spill folder, never reported
+        self.fail_turn = False
+
+    def bad(self) -> bool:
+        return self.turn >= BAD_FROM
+
+    def outputs(self) -> Path:
+        root = Path(os.environ["CLAUDE_CONFIG_DIR"]) if os.environ.get("CLAUDE_CONFIG_DIR") else TMP / "fake-claude-home"
+        slug = re.sub(r"[^A-Za-z0-9]", "-", str(Path.cwd().resolve()))
+        folder = root / "projects" / slug / self.conversation / "tool-results"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def slow_connected(self, for_status: bool) -> bool:
+        return self.turn >= PENDING_TURNS if for_status and STATUS_AHEAD else self.turn > PENDING_TURNS
 
     def statuses(self) -> list[dict]:
-        slow = "pending" if self.turn <= PENDING_TURNS else "connected"
         return [
             {"name": "echo", "status": "connected", "source": "user", "transport": "stdio",
              "tools": [{"name": "echo", "annotations": {"readOnly": True}}, {"name": "fail"}]},
             {"name": "locked", "status": "needs-auth", "source": "user"},
-            {"name": "slow", "status": slow, "source": "plugin"},
+            {"name": "slow", "status": "connected" if self.slow_connected(True) else "pending", "source": "plugin"},
             {"name": "claude.ai Echo", "status": "connected", "source": "claudeai"},
         ]
 
     def tool_defs(self) -> list[dict]:
         names = list(self.tools)
-        names += [f"mcp__echo__{t}" for t in ("echo", "image", "lossless", "big", "fail", "empty")]
+        names += [f"mcp__echo__{t}" for t in ("echo", "image", "lossless", "big", "outside", "fail", "empty", "drop", "turnfail")]
         names += ["mcp__claude_ai_Echo__echo"]
-        if self.turn > PENDING_TURNS:
+        if self.slow_connected(False):
             names.append("mcp__slow__hi")
         return [{"name": n, "description": f"tool {n}", "input_schema": SCHEMA} for n in names]
 
     def init(self) -> None:
-        emit({"type": "system", "subtype": "init", "tools": [t["name"] for t in self.tool_defs()],
-              "mcp_servers": [{k: s[k] for k in ("name", "status", "source")} for s in self.statuses()],
-              "served_by_anthropic": False, "claude_code_version": "0.0-fake", "slash_commands": ["clear"]})
+        event = {"type": "system", "subtype": "init", "session_id": self.session,
+                 "tools": [t["name"] for t in self.tool_defs()],
+                 "mcp_servers": [{k: s[k] for k in ("name", "status", "source")} for s in self.statuses()],
+                 "served_by_anthropic": False, "claude_code_version": "0.0-fake", "slash_commands": ["clear"]}
+        if self.bad() and SERVED == "true":
+            event["served_by_anthropic"] = True
+        elif self.bad() and SERVED == "missing":
+            del event["served_by_anthropic"]
+        emit(event)
 
-    def run_tool(self, name: str, tool_input: dict) -> dict:
+    def result(self, **extra: object) -> None:
+        event: dict = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
+                       "session_id": self.session, "total_cost_usd": self.cost, **extra}
+        if self.bad() and COST == "missing":
+            del event["total_cost_usd"]
+        elif self.bad() and COST:
+            event["total_cost_usd"] = float(COST)
+        emit(event)
+
+    def run_tool(self, name: str, tool_input: dict) -> dict | None:
         if name == "WebFetch":
             body = {"model": "haiku", "stream": True, "messages": [{"role": "user", "content": (
                 "\nWeb page content:\n---\n# Fake Page\n\nhello\n---\n\n" + tool_input.get("prompt", "") +
@@ -104,32 +148,40 @@ class Fake:
         if name == "ReadMcpResourceTool":
             return {"content": json.dumps({"contents": [{"uri": tool_input["uri"], "text": "resource body"}]})}
         short = name.rsplit("__", 1)[-1]
-        if short in {"echo", "hi"}:
-            return {"content": [{"type": "text", "text": json.dumps(tool_input, sort_keys=True)}]}
-        if short == "image":
-            data = base64.b64encode(b"LOSSY").decode()
-            return {"content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}]}
-        if short == "lossless":
-            path = TMP / f"fake-claude-{os.getpid()}.png"
-            path.write_bytes(b"ORIGINAL")
-            data = base64.b64encode(b"LOSSY").decode()
-            return {"content": [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": data}},
-                                {"type": "text", "text": f"[Image: source: {path}]"}]}
-        if short == "big":
-            path = TMP / f"fake-claude-{os.getpid()}-big.txt"
-            path.write_text("x" * 60_000)
-            note = f"Output too large (60KB). Full output saved to: {path}\n\nPreview:\nxxx"
-            return {"content": f"<persisted-output>\n{note}\n</persisted-output>"}
-        if short == "fail":
-            return {"content": "boom", "is_error": True}
-        if short == "empty":
-            return {"content": f"({name} completed with no output)"}
+        lossy = base64.b64encode(b"LOSSY").decode()
+        match short:
+            case "echo" | "hi":
+                return {"content": [{"type": "text", "text": json.dumps(tool_input, sort_keys=True)}]}
+            case "image":
+                return {"content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": lossy}}]}
+            case "lossless":
+                path = self.outputs() / "image.png"
+                path.write_bytes(b"ORIGINAL")
+                return {"content": [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": lossy}},
+                                    {"type": "text", "text": f"[Image: source: {path}]"}]}
+            case "big" | "outside":
+                path = (self.outputs() if short == "big" else TMP) / f"fake-claude-{os.getpid()}-{short}.txt"
+                path.write_text("x" * 60_000)
+                note = f"Output too large (60KB). Full output saved to: {path}\n\nPreview:\nxxx"
+                return {"content": f"<persisted-output>\n{note}\n</persisted-output>"}
+            case "fail":
+                return {"content": "boom", "is_error": True}
+            case "empty":
+                return {"content": f"({name} completed with no output)"}
+            case "drop":
+                return None
+            case "turnfail":
+                self.fail_turn = True
+                return {"content": "ok"}
         return {"content": f"<tool_use_error>No such tool available: {name}</tool_use_error>", "is_error": True}
 
     def query(self, text: str) -> None:
         self.turn += 1
         self.init()
         self.history.append({"role": "user", "content": [{"type": "text", "text": text}]})
+        if SKIP_MODEL and self.bad():
+            self.result()
+            return
         while True:
             body = {"model": "haiku", "stream": True, "tools": self.tool_defs(),
                     "messages": [*self.history, {"role": "system", "content": "<total_tokens>1</total_tokens>"}]}
@@ -142,9 +194,15 @@ class Fake:
             results = []
             for block in blocks:
                 if block["type"] == "tool_use":
-                    results.append({"type": "tool_result", "tool_use_id": block["id"], **self.run_tool(block["name"], block["input"])})
-            self.history.append({"role": "user", "content": results})
-        emit({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "total_cost_usd": self.cost})
+                    outcome = self.run_tool(block["name"], block["input"])
+                    if outcome is not None:
+                        results.append({"type": "tool_result", "tool_use_id": block["id"], **outcome})
+            self.history.append({"role": "user", "content": results or [{"type": "text", "text": "(nothing)"}]})
+        if self.fail_turn:
+            self.fail_turn = False
+            self.result(subtype="error_during_execution", is_error=True)
+        else:
+            self.result()
         if EXIT_AFTER and self.turn >= EXIT_AFTER:
             sys.exit(3)
 
@@ -163,10 +221,11 @@ class Fake:
         text = content if isinstance(content, str) else "".join(b.get("text", "") for b in content)
         if text.strip() == "/clear":
             self.history = []
-            emit({"type": "conversation_reset", "trigger": "clear"})
+            self.session = str(uuid.uuid4())
+            self.conversation = str(uuid.uuid4())
+            emit({"type": "conversation_reset", "trigger": "clear", "session_id": self.session})
             self.init()
-            emit({"type": "result", "subtype": "success", "is_error": False, "num_turns": 0, "total_cost_usd": self.cost,
-                  "local_command": "clear"})
+            self.result(num_turns=0, local_command="clear")
             return
         self.query(text)
 

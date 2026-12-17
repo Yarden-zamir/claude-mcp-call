@@ -16,8 +16,11 @@ import http.server
 import json
 import mimetypes
 import os
+import re
 import secrets
+import shlex
 import shutil
+import socket
 import string
 import subprocess
 import tempfile
@@ -25,6 +28,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple, Self
@@ -44,6 +48,7 @@ __all__ = [
     "build_command",
     "build_settings",
     "child_env",
+    "inspect_command",
     "login_command",
 ]
 
@@ -57,6 +62,9 @@ WEBFETCH_MARKER = "\nWeb page content:\n---\n"
 WEBFETCH_INSTRUCTIONS = "\n\nProvide a concise response based only on the content above."
 CLEAR_AFTER_TURNS = 20
 CLEAR_AFTER_BYTES = 50_000
+MESSAGE_COUNT_HISTORY = 64
+MAX_REQUEST_BYTES = 64 * 1024 * 1024
+REQUEST_READ_TIMEOUT = 30.0
 
 # Turn off cloud providers that bypass ANTHROPIC_BASE_URL, plus non-essential background traffic.
 ISOLATION_ENV: dict[str, str] = {
@@ -244,9 +252,13 @@ def wire_prefix(server: str) -> str:
     return f"mcp__{sanitize_name(server)}__"
 
 
-def resolve_wire_name(call: Call, available: Iterable[str]) -> str | None:
+def resolve_wire_name(call: Call, available: Iterable[str], builtins: Iterable[str] | None = None) -> str | None:
+    """The `tools[]` name of a call, or None. A built-in call (`server == ""`) must name an enabled built-in,
+    never an MCP wire name."""
     names = set(available)
     if not call.server:
+        if call.tool.startswith("mcp__") or (builtins is not None and call.tool not in set(builtins)):
+            return None
         return call.tool if call.tool in names else None
     prefix = wire_prefix(call.server)
     for candidate in (f"{prefix}{call.tool}", f"{prefix}{sanitize_name(call.tool)}"):
@@ -257,19 +269,32 @@ def resolve_wire_name(call: Call, available: Iterable[str]) -> str | None:
 
 def login_command(server: str, config_dir: str | os.PathLike[str] | None = None) -> str:
     """The exact command that logs in to an MCP server or claude.ai connector in one profile."""
-    quoted = json.dumps(server) if any(c in server for c in " '\"$`\\") else server
-    prefix = f"CLAUDE_CONFIG_DIR={json.dumps(str(config_dir))} " if config_dir else ""
-    return f"{prefix}claude mcp login {quoted}"
+    return f"{_profile_prefix(config_dir)}claude mcp login {shlex.quote(server)}"
+
+
+def inspect_command(server: str, config_dir: str | os.PathLike[str] | None = None) -> str:
+    """The exact command that shows why an MCP server failed in one profile."""
+    return f"{_profile_prefix(config_dir)}claude mcp get {shlex.quote(server)}"
+
+
+def _profile_prefix(config_dir: str | os.PathLike[str] | None) -> str:
+    return f"CLAUDE_CONFIG_DIR={shlex.quote(str(config_dir))} " if config_dir else ""
 
 
 def unavailable_reason(call: Call, servers: Mapping[str, ServerInfo], tool_names: Iterable[str],
                        config_dir: str | os.PathLike[str] | None = None, builtin_tools: Sequence[str] = ()) -> str:
     """Why a call cannot run, phrased as the action that fixes it."""
     if not call.server:
+        if call.tool.startswith("mcp__"):
+            return f"{call.tool!r} is an MCP wire name, not a built-in; call it with its server name instead"
         if call.tool in RESOURCE_TOOLS or call.tool in builtin_tools:
             return f"built-in tool {call.tool!r} is not available in this Claude Code version"
         return f"built-in tool {call.tool!r} is not enabled; start the worker with builtin_tools=[{call.tool!r}]"
     info = servers.get(call.server)
+    twins = sorted(n for n in servers if n != call.server and sanitize_name(n) == sanitize_name(call.server))
+    if info is not None and twins:
+        return (f"MCP server {call.server!r} is ambiguous: {', '.join(map(repr, twins))} has the same tool prefix "
+                f"{wire_prefix(call.server)!r}; rename or deny one of them")
     if info is None:
         known = ", ".join(sorted(servers)) or "none"
         return f"MCP server {call.server!r} is not configured in this profile (servers: {known})"
@@ -278,7 +303,7 @@ def unavailable_reason(call: Call, servers: Mapping[str, ServerInfo], tool_names
             return f"MCP server {call.server!r} needs login: run `{login_command(call.server, config_dir)}`"
         case "failed":
             detail = f": {info.error}" if info.error else ""
-            return f"MCP server {call.server!r} failed to connect{detail}; check `claude mcp get {json.dumps(call.server)}`"
+            return f"MCP server {call.server!r} failed to connect{detail}; inspect it with `{inspect_command(call.server, config_dir)}`"
         case "pending":
             return f"MCP server {call.server!r} is still connecting"
         case "disabled":
@@ -375,15 +400,24 @@ def webfetch_markdown(text: str, prompt: str | None = None) -> str | None:
     return text[start:end] if end >= start else text[start:]
 
 
+
+
 # --- Tool results -----------------------------------------------------------------------------------
 
+type PathCheck = Callable[[Path], bool]
 
-def _is_safe_path(path: Path, roots: Sequence[Path]) -> bool:
+
+def deny_all(_: Path) -> bool:
+    return False
+
+
+def _readable(path: Path, allowed: PathCheck) -> Path | None:
+    """The resolved file when `allowed` proves this worker's session wrote it, else None."""
     try:
-        resolved = path.resolve()
+        resolved = path.resolve(strict=True)
     except OSError:
-        return False
-    return any(resolved.is_relative_to(root) for root in roots)
+        return None
+    return resolved if resolved.is_file() and allowed(resolved) else None
 
 
 def _is_content_blocks(parsed: object) -> bool:
@@ -402,20 +436,20 @@ def _is_content_blocks(parsed: object) -> bool:
     return True
 
 
-def unwrap_persisted(text: str, roots: Sequence[Path]) -> list[JSON] | None:
+def unwrap_persisted(text: str, allowed: PathCheck) -> list[JSON] | None:
     """Claude Code spills a large tool output to a file and sends `<persisted-output>` instead. Read the file
-    now, while it exists, restricted to Claude Code's own folders."""
+    now, while it exists, only when `allowed` proves the current session wrote it. None keeps the original text."""
     if not text.startswith("<persisted-output>") or "Full output saved to: " not in text:
         return None
     raw_path = text.split("Full output saved to: ", 1)[1].partition("\n")[0].strip()
     if not raw_path:
         return None
-    saved = Path(raw_path)
-    if not _is_safe_path(saved, roots) or not saved.is_file():
+    saved = _readable(Path(raw_path), allowed)
+    if saved is None:
         return None
     try:
         raw = saved.read_text()
-    except OSError:
+    except OSError, UnicodeDecodeError:
         return None
     try:
         parsed = json.loads(raw)
@@ -426,8 +460,9 @@ def unwrap_persisted(text: str, roots: Sequence[Path]) -> list[JSON] | None:
     return [{"type": "text", "text": raw}]
 
 
-def _image(block: JSON, note: object, roots: Sequence[Path]) -> tuple[Image | None, bool]:
-    """An image block, preferring the lossless original when the next block is `[Image: source: <path>]`."""
+def _image(block: JSON, note: object, allowed: PathCheck) -> tuple[Image | None, bool]:
+    """An image block, preferring the lossless original when the next block is `[Image: source: <path>]` and the
+    file belongs to this session. Otherwise the inline image stays."""
     source = block.get("source")
     source = source if isinstance(source, dict) else {}
     consumed = False
@@ -435,14 +470,12 @@ def _image(block: JSON, note: object, roots: Sequence[Path]) -> tuple[Image | No
         stripped = str(note["text"]).strip()
         if stripped.startswith("[Image: source: ") and stripped.endswith("]"):
             consumed = True
-            path = Path(stripped.removeprefix("[Image: source: ").removesuffix("]").strip())
-            if _is_safe_path(path, roots) and path.is_file():
-                try:
+            path = _readable(Path(stripped.removeprefix("[Image: source: ").removesuffix("]").strip()), allowed)
+            if path is not None:
+                with suppress(OSError):
                     guessed = mimetypes.guess_type(path.name)[0]
                     media = guessed or str(source.get("media_type") or "application/octet-stream")
                     return Image(media, path.read_bytes()), True
-                except OSError:
-                    pass
     data = source.get("data")
     if source.get("type") == "base64" and isinstance(data, str):
         try:
@@ -452,7 +485,7 @@ def _image(block: JSON, note: object, roots: Sequence[Path]) -> tuple[Image | No
     return None, consumed
 
 
-def parse_tool_result(call: Call, wire_name: str, block: Mapping[str, object], roots: Sequence[Path]) -> Answer | ToolFailed:
+def parse_tool_result(call: Call, wire_name: str, block: Mapping[str, object], allowed: PathCheck = deny_all) -> Answer | ToolFailed:
     content = block.get("content")
     if isinstance(content, str):
         raw: list[JSON] = [{"type": "text", "text": content}]
@@ -464,7 +497,7 @@ def parse_tool_result(call: Call, wire_name: str, block: Mapping[str, object], r
     for item in raw:
         text = item.get("text")
         if item.get("type") == "text" and isinstance(text, str):
-            unwrapped = unwrap_persisted(text, roots)
+            unwrapped = unwrap_persisted(text, allowed)
             if unwrapped is not None:
                 blocks.extend(unwrapped)
                 continue
@@ -475,7 +508,7 @@ def parse_tool_result(call: Call, wire_name: str, block: Mapping[str, object], r
     while i < len(blocks):
         item = blocks[i]
         if item.get("type") == "image":
-            image, consumed = _image(item, blocks[i + 1] if i + 1 < len(blocks) else None, roots)
+            image, consumed = _image(item, blocks[i + 1] if i + 1 < len(blocks) else None, allowed)
             if image is not None:
                 images.append(image)
             i += 2 if consumed else 1
@@ -491,6 +524,13 @@ def parse_tool_result(call: Call, wire_name: str, block: Mapping[str, object], r
     if not images and joined == f"({wire_name} completed with no output)":
         joined = ""
     return Answer(joined, tuple(images))
+
+
+def answer_bytes(answer: Answer | ToolFailed) -> int:
+    """Encoded size of an outcome, as it grows the conversation."""
+    if isinstance(answer, ToolFailed):
+        return len(answer.reason.encode())
+    return len(answer.encode()) + sum(len(image.data) for image in answer.images)
 
 
 # --- The fake model: one conversation state machine --------------------------------------------------
@@ -513,8 +553,9 @@ class Conversation:
     """
 
     sentinel: str
-    roots: Sequence[Path] = ()
+    allowed: PathCheck = deny_all
     webfetch_echo: bool = False
+    builtins: frozenset[str] = frozenset(RESOURCE_TOOLS)
     lock: threading.Lock = field(default_factory=threading.Lock)
     plans: dict[str, list[_Planned]] = field(default_factory=dict)
     pending: dict[str, tuple[Call, str]] = field(default_factory=dict)
@@ -522,7 +563,7 @@ class Conversation:
     unresolved: dict[str, Call] = field(default_factory=dict)
     raw_tools: dict[str, JSON] = field(default_factory=dict)
     tool_names: frozenset[str] = frozenset()
-    message_counts: list[int] = field(default_factory=list)
+    message_counts: deque[int] = field(default_factory=lambda: deque(maxlen=MESSAGE_COUNT_HISTORY))
     main_requests: int = 0
     side_requests: int = 0
     webfetch_echoes: int = 0
@@ -547,6 +588,10 @@ class Conversation:
                 self.pending.pop(call_id, None)
             self.plans = {t: p for t, p in self.plans.items() if not any(x.call_id in out for x in p)}
             return out
+
+    def snapshot(self) -> tuple[int, frozenset[str], dict[str, JSON]]:
+        with self.lock:
+            return self.main_requests, self.tool_names, dict(self.raw_tools)
 
     def is_main(self, body: Mapping[str, object]) -> bool:
         messages = body.get("messages")
@@ -608,7 +653,7 @@ class Conversation:
                     call_id = str(block.get("tool_use_id", ""))
                     if call_id in self.pending:
                         call, wire = self.pending.pop(call_id)
-                        self.results[call_id] = parse_tool_result(call, wire, block, self.roots)
+                        self.results[call_id] = parse_tool_result(call, wire, block, self.allowed)
         last_user = next((m for m in reversed(messages) if m.get("role") == "user"), None)
         content = None if last_user is None else last_user.get("content")
         has_results = isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
@@ -618,7 +663,7 @@ class Conversation:
             if token is not None:
                 wire_calls: list[tuple[str, str, str]] = []
                 for planned in self.plans.pop(token):
-                    wire = resolve_wire_name(planned.call, self.tool_names)
+                    wire = resolve_wire_name(planned.call, self.tool_names, self.builtins)
                     if wire is None:
                         self.unresolved[planned.call_id] = planned.call
                         continue
@@ -635,9 +680,93 @@ def _tool_use_json(msg_id: str, calls: Sequence[tuple[str, str, str]]) -> bytes:
                        "stop_reason": "tool_use", "stop_sequence": None, "usage": _usage()}).encode()
 
 
-class _LoopbackServer(http.server.ThreadingHTTPServer):
+# --- Loopback HTTP ----------------------------------------------------------------------------------
+
+
+class BoundedHandler(http.server.BaseHTTPRequestHandler):
+    """A request handler whose reads time out and whose bodies are size-checked."""
+
+    timeout = REQUEST_READ_TIMEOUT
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+    def read_body(self) -> bytes | None:
+        """The request body, or None after an error reply (bad length) or an early EOF."""
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            length = -1
+        if length < 0 or length > MAX_REQUEST_BYTES:
+            self.close_connection = True
+            self.send_bytes(413 if length > MAX_REQUEST_BYTES else 400, "text/plain", b"bad content length")
+            return None
+        body = self.rfile.read(length)
+        if len(body) != length:
+            self.close_connection = True
+            return None
+        return body
+
+    def send_bytes(self, code: int, content_type: str, payload: bytes) -> None:
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        except BrokenPipeError, ConnectionResetError, TimeoutError:
+            self.close_connection = True
+
+
+class LoopbackServer(http.server.ThreadingHTTPServer):
+    """`127.0.0.1`-only threaded HTTP server. `close()` stops accepting and closes every accepted socket, so no
+    idle or half-sent connection keeps a handler thread alive."""
+
     daemon_threads = True
     block_on_close = False
+
+    def __init__(self, handler: type[http.server.BaseHTTPRequestHandler], name: str = "cmcp-loopback"):
+        self._open: set[socket.socket] = set()
+        self._open_lock = threading.Lock()
+        super().__init__(("127.0.0.1", 0), handler)
+        self._thread = threading.Thread(target=self.serve_forever, name=name, daemon=True)
+        self._thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server_port}"
+
+    def process_request(self, request: socket.socket | tuple[bytes, socket.socket], client_address: object) -> None:
+        if isinstance(request, socket.socket):
+            with self._open_lock:
+                self._open.add(request)
+        super().process_request(request, client_address)
+
+    def shutdown_request(self, request: socket.socket | tuple[bytes, socket.socket]) -> None:
+        if isinstance(request, socket.socket):
+            with self._open_lock:
+                self._open.discard(request)
+        super().shutdown_request(request)
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        pass  # timeouts and resets of loopback clients are expected
+
+    def open_connections(self) -> int:
+        with self._open_lock:
+            return len(self._open)
+
+    def close(self) -> None:
+        self.shutdown()
+        self.server_close()
+        with self._open_lock:
+            sockets = list(self._open)
+            self._open.clear()
+        for sock in sockets:
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with suppress(OSError):
+                sock.close()
+        self._thread.join(timeout=5)
 
 
 class FakeModelServer:
@@ -647,48 +776,49 @@ class FakeModelServer:
         self.conversation = conversation
         convo = conversation
 
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: object) -> None:
-                pass
-
+        class Handler(BoundedHandler):
             def do_POST(self) -> None:
-                raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
-                self._send(*convo.handle(self.path, raw))
+                body = self.read_body()
+                if body is not None:
+                    self.send_bytes(*convo.handle(self.path, body))
 
             def do_GET(self) -> None:
-                self._send(404, "text/plain", b"not found")
+                self.send_bytes(404, "text/plain", b"not found")
 
-            def _send(self, code: int, content_type: str, payload: bytes) -> None:
-                try:
-                    self.send_response(code)
-                    self.send_header("Content-Type", content_type)
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-        self._server = _LoopbackServer(("127.0.0.1", 0), Handler)
-        self._thread = threading.Thread(target=self._server.serve_forever, name="cmcp-fake-model", daemon=True)
-        self._thread.start()
+        self.server = LoopbackServer(Handler, "cmcp-fake-model")
 
     @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self._server.server_port}"
+        return self.server.url
 
     def close(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
+        self.server.close()
+
+
+def private_dir(path: Path) -> Path:
+    """Create `path` (or take the existing one) as a directory only this user can enter: mode 0700, owned by us,
+    not a symlink. Raises WorkerError when that cannot be ensured."""
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.is_symlink() or not path.is_dir():
+        raise WorkerError(f"{path} must be a real directory")
+    with suppress(OSError):
+        path.chmod(0o700)
+    info = path.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise WorkerError(f"{path} is not private (mode {oct(info.st_mode & 0o777)}, owner {info.st_uid})")
+    return path
 
 
 def neutral_cwd(env: Mapping[str, str] | None = None) -> Path:
-    """An empty, stable working folder for workers without `cwd`: no project settings or CLAUDE.md load from it,
-    and every such worker shares one `~/.claude/projects/<folder>` entry instead of leaving one per run."""
+    """The private parent of per-worker working folders: `$XDG_CACHE_HOME/claude-mcp-call/workdir` (0700)."""
     source = os.environ if env is None else env
     cache = Path(source["XDG_CACHE_HOME"]) if source.get("XDG_CACHE_HOME") else Path.home() / ".cache"
-    folder = cache / "claude-mcp-call" / "workdir"
-    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-    return folder
+    return private_dir(private_dir(cache / "claude-mcp-call") / "workdir")
+
+
+def project_slug(cwd: Path) -> str:
+    """Claude Code's `~/.claude/projects/<slug>` name for a working folder."""
+    return re.sub(r"[^A-Za-z0-9]", "-", str(cwd.resolve()))
 
 
 # --- Worker -----------------------------------------------------------------------------------------
@@ -718,6 +848,11 @@ class Worker:
     `config_dir` picks the Claude Code profile (`CLAUDE_CONFIG_DIR`); None scrubs any inherited value and uses
     `~/.claude`. `cwd` loads project settings and `.mcp.json` from that folder. `builtin_tools` enables Claude
     Code built-ins such as `WebFetch` (answered locally at $0). `deny` turns off MCP servers by name.
+
+    Every model turn must reach the local fake server, every `system:init` must say `served_by_anthropic: false`
+    and every `result` must report `total_cost_usd == 0`. Any violation, a failed turn or a dispatched call
+    without a `tool_result` makes the worker BROKEN: it refuses further calls. Ordinary tool errors are
+    returned as ToolFailed and keep it READY.
     """
 
     def __init__(self, *, config_dir: str | os.PathLike[str] | None = None, cwd: str | os.PathLike[str] | None = None,
@@ -747,26 +882,33 @@ class Worker:
         self.bytes_since_clear = 0
         self.boot_seconds = 0.0
         self.last_clear_seconds = 0.0
-        self.served_by_anthropic: bool | None = None
+        self.served_by_anthropic: bool | None = None  # False only after Claude Code said so explicitly
+        self.inits_seen = 0
+        self.results_seen = 0
+        self.total_cost_usd = 0.0  # the largest cumulative cost Claude Code reported; must stay 0
         self.claude_code_version = ""
-        self.costs: list[float] = []
         self.slash_commands: tuple[str, ...] = ()
-        self._init_tools: tuple[str, ...] = ()
+        self._violation: str | None = None
         self._init_servers: dict[str, ServerInfo] = {}
         self._status_servers: dict[str, ServerInfo] = {}
         self._connectors_pending = False
         self._lock = threading.RLock()
         self._cv = threading.Condition()
-        self._results: list[JSON] = []
+        self._inbox: deque[JSON] = deque()
         self._controls: dict[str, JSON] = {}
         self._control_counter = 0
         self._call_counter = 0
         self._stderr: deque[str] = deque(maxlen=200)
         self._proc: subprocess.Popen[str] | None = None
         self._server: FakeModelServer | None = None
-        self._settings_path: Path | None = None
-        self._tmp: tempfile.TemporaryDirectory[str] | None = None
-        self.conversation = Conversation(self.sentinel, webfetch_echo="WebFetch" in self.builtin_tools)
+        self._tmp: Path | None = None
+        self._own_cwd: Path | None = None
+        self._projects = ((self.config_dir or Path.home() / ".claude").resolve()) / "projects"
+        self._outputs: Path | None = None
+        self._preexisting: frozenset[str] = frozenset()
+        self.conversation = Conversation(self.sentinel, allowed=self._is_own_artifact,
+                                         webfetch_echo="WebFetch" in self.builtin_tools,
+                                         builtins=frozenset((*RESOURCE_TOOLS, *self.builtin_tools)))
 
     # -- lifecycle --
 
@@ -783,29 +925,33 @@ class Worker:
         self.state = WorkerState.BOOTING
         started = time.monotonic()
         try:
-            self._tmp = tempfile.TemporaryDirectory(prefix="claude-mcp-call-")
-            roots = [Path(self._tmp.name).resolve(), Path(tempfile.gettempdir()).resolve(),
-                     (self.config_dir or Path.home() / ".claude").resolve() / "projects"]
-            base = os.environ if self._base_env is None else self._base_env
-            if base.get("CLAUDE_CODE_TMPDIR"):
-                roots.append(Path(base["CLAUDE_CODE_TMPDIR"]).resolve())
-            self.conversation.roots = tuple(roots)
+            self._tmp = Path(tempfile.mkdtemp(prefix="claude-mcp-call-")).resolve()
             self._server = FakeModelServer(self.conversation)
-            fd, settings_path = tempfile.mkstemp(prefix="settings-", suffix=".json", dir=self._tmp.name)
-            self._settings_path = Path(settings_path)
+            settings_path = self._tmp / "settings.json"
+            fd = os.open(settings_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w") as file:
                 json.dump(build_settings(self._server.url, self.deny, webfetch="WebFetch" in self.builtin_tools), file)
-            command = build_command(self._settings_path, claude=self.claude, chrome=self.chrome,
+            command = build_command(settings_path, claude=self.claude, chrome=self.chrome,
                                     builtin_tools=self.builtin_tools, project=self.cwd is not None, mcp_config=self.mcp_config)
+            base = os.environ if self._base_env is None else self._base_env
+            if self.cwd is None:
+                # A private folder per worker gives it its own ~/.claude/projects/<slug>: no other process spills there.
+                self._own_cwd = private_dir(neutral_cwd(base) / secrets.token_hex(8))
+            workdir = (self.cwd or self._own_cwd or Path.cwd()).resolve()
+            self._outputs = self._projects / project_slug(workdir)
+            with suppress(OSError):
+                self._preexisting = frozenset(p.name for p in self._outputs.iterdir())
             self._proc = subprocess.Popen(
                 command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
-                cwd=self.cwd or neutral_cwd(base), env=child_env(self._server.url, self.config_dir, self._base_env),
+                cwd=workdir, env=child_env(self._server.url, self.config_dir, self._base_env),
             )
             threading.Thread(target=self._read_stdout, name="cmcp-stdout", daemon=True).start()
             threading.Thread(target=self._read_stderr, name="cmcp-stderr", daemon=True).start()
             self._turn("warm")
             self._settle(None)
             self._clear()
+            if self.served_by_anthropic is not False:
+                raise ModelWasCalled("Claude Code never reported served_by_anthropic=false")
             self.state = WorkerState.READY
             self.boot_seconds = time.monotonic() - started
             return self
@@ -820,11 +966,9 @@ class Worker:
         proc = self._proc
         try:
             if proc is not None:
-                try:
+                with suppress(OSError):
                     if proc.stdin is not None:
                         proc.stdin.close()
-                except OSError:
-                    pass
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -840,12 +984,30 @@ class Worker:
                 self._server.close()
                 self._server = None
             if self._tmp is not None:
-                shutil.rmtree(self._tmp.name, ignore_errors=True)
+                shutil.rmtree(self._tmp, ignore_errors=True)
                 self._tmp = None
-            self._settings_path = None
+            if self._own_cwd is not None:
+                # Only empty folders go: Claude Code deletes its spill folders on exit; anything left stays.
+                for folder in (self._own_cwd, self._outputs):
+                    with suppress(OSError):
+                        if folder is not None:
+                            folder.rmdir()
+                self._own_cwd = None
             self.state = WorkerState.CLOSED
             with self._cv:
                 self._cv.notify_all()
+
+    def _is_own_artifact(self, path: Path) -> bool:
+        """True for files in this worker's temp folder, or in a conversation folder that Claude Code created under
+        this worker's `~/.claude/projects/<slug>` after the worker started. Claude Code names that folder with an
+        id it never reports, so ownership comes from the slug (unique per worker without `cwd`) and creation time."""
+        if self._tmp is not None and path.is_relative_to(self._tmp):
+            return True
+        outputs = self._outputs
+        if outputs is None or not path.is_relative_to(outputs):
+            return False
+        parts = path.relative_to(outputs).parts
+        return len(parts) >= 2 and parts[0] not in self._preexisting
 
     # -- stream-json I/O --
 
@@ -870,28 +1032,40 @@ class Worker:
         for line in proc.stderr:
             self._stderr.append(line)
 
+    def _violate(self, reason: str) -> None:
+        if self._violation is None:
+            self._violation = reason
+
     def _on_event(self, event: JSON) -> None:
         kind = event.get("type")
         with self._cv:
             if kind == "system" and event.get("subtype") == "init":
+                self.inits_seen += 1
                 servers = event.get("mcp_servers")
                 if isinstance(servers, list):
                     self._init_servers = {s.name: s for s in (_server_info(x) for x in servers if isinstance(x, dict))}
-                tools = event.get("tools")
-                if isinstance(tools, list):
-                    self._init_tools = tuple(str(t) for t in tools)
                 commands = event.get("slash_commands")
                 if isinstance(commands, list):
                     self.slash_commands = tuple(str(c) for c in commands)
                 served = event.get("served_by_anthropic")
-                if isinstance(served, bool):
-                    self.served_by_anthropic = served if self.served_by_anthropic is None else self.served_by_anthropic or served
+                if served is False:
+                    if self.served_by_anthropic is None:
+                        self.served_by_anthropic = False
+                else:
+                    if served is True:
+                        self.served_by_anthropic = True
+                    self._violate(f"system:init reported served_by_anthropic={served!r} (must be false)")
                 self.claude_code_version = str(event.get("claude_code_version") or self.claude_code_version)
             elif kind == "result":
+                self.results_seen += 1
                 cost = event.get("total_cost_usd")
-                if isinstance(cost, int | float):
-                    self.costs.append(float(cost))
-                self._results.append(event)
+                if isinstance(cost, bool) or not isinstance(cost, int | float):
+                    self._violate(f"result without a numeric total_cost_usd ({cost!r})")
+                else:
+                    self.total_cost_usd = max(self.total_cost_usd, float(cost))
+                    if cost != 0:
+                        self._violate(f"Claude Code reported total_cost_usd={cost}")
+                self._inbox.append(event)
             elif kind == "control_response":
                 response = event.get("response")
                 if isinstance(response, dict):
@@ -900,6 +1074,13 @@ class Worker:
                 self.resets += 1
             self._cv.notify_all()
 
+    def _check_evidence(self) -> None:
+        with self._cv:
+            violation = self._violation
+        if violation is not None:
+            self.state = WorkerState.BROKEN
+            raise ModelWasCalled(violation)
+
     def _write(self, message: JSON) -> None:
         proc = self._proc
         if proc is None or proc.stdin is None:
@@ -907,7 +1088,7 @@ class Worker:
         try:
             proc.stdin.write(json.dumps(message) + "\n")
             proc.stdin.flush()
-        except (BrokenPipeError, OSError, ValueError) as exc:
+        except (OSError, ValueError) as exc:
             self.state = WorkerState.BROKEN
             raise WorkerError(f"claude stdin closed: {self._stderr_tail()}") from exc
 
@@ -929,17 +1110,32 @@ class Worker:
                     raise WorkerError(f"claude did not finish {what} within {timeout:.0f} s")
                 self._cv.wait(min(remaining, 0.25))
 
-    def _turn(self, text: str, timeout: float | None = None) -> JSON:
+    def _send_user(self, content: str, what: str, timeout: float | None = None) -> JSON:
+        """Send one user message and return its `result` event, consumed from the inbox."""
         with self._cv:
-            seen = len(self._results)
-        self._write({"type": "user", "message": {"role": "user", "content": f"{self.sentinel} {text}"}})
-        self._wait(lambda: len(self._results) > seen, "a turn", timeout or self.timeout)
+            self._inbox.clear()
+        self._write({"type": "user", "message": {"role": "user", "content": content}})
+        self._wait(lambda: bool(self._inbox), what, timeout or self.timeout)
         with self._cv:
-            result = self._results[seen]
-        self.turns += 1
-        self.turns_since_clear += 1
-        if result.get("is_error") and result.get("subtype") != "success":
-            raise WorkerError(f"turn failed: {json.dumps(result)[:500]}")
+            return self._inbox.popleft()
+
+    def _turn(self, text: str) -> JSON:
+        """One model turn. It must reach the local fake server and end successfully at $0, or the worker breaks."""
+        before = self.conversation.snapshot()[0]
+        content = f"{self.sentinel} {text}"
+        try:
+            result = self._send_user(content, "a turn")
+            self.turns += 1
+            self.turns_since_clear += 1
+            self.bytes_since_clear += len(content.encode())
+            self._check_evidence()
+            if result.get("is_error") or result.get("subtype") != "success":
+                raise WorkerError(f"turn failed: {json.dumps(result, default=str)[:500]}")
+            if self.conversation.snapshot()[0] <= before:
+                raise ModelWasCalled("a turn finished without any request to the local fake model server")
+        except BaseException:
+            self.state = WorkerState.BROKEN
+            raise
         return result
 
     def control(self, subtype: str, timeout: float = 15.0, **fields: object) -> JSON:
@@ -952,7 +1148,7 @@ class Worker:
         with self._cv:
             response = self._controls.pop(request_id)
         if response.get("subtype") != "success":
-            raise WorkerError(f"control {subtype} failed: {json.dumps(response)[:500]}")
+            raise WorkerError(f"control {subtype} failed: {json.dumps(response, default=str)[:500]}")
         inner = response.get("response")
         return inner if isinstance(inner, dict) else {}
 
@@ -966,41 +1162,61 @@ class Worker:
             self._connectors_pending = bool(status.get("connectorsPending"))
         return infos
 
+    def _infos(self) -> dict[str, ServerInfo]:
+        with self._cv:
+            return dict(self._init_servers) | self._status_servers
+
     def _settle(self, names: Iterable[str] | None) -> None:
         """Run cheap local turns until the named servers (all when None) stop `pending` and claude.ai connectors
-        are listed, or until `connect_timeout`. Claude Code connects servers lazily after the first turn."""
+        are listed, or until `connect_timeout`. Claude Code connects servers lazily after the first turn. Then
+        refresh the tool schemas once if a server connected after the last model request."""
         wanted = None if names is None else set(names)
         deadline = time.monotonic() + self.connect_timeout
         while True:
             infos = {s.name: s for s in self.mcp_status()}
-            infos |= {n: s for n, s in self._init_servers.items() if n not in infos}
+            infos |= {n: s for n, s in self._infos().items() if n not in infos}
             relevant = infos.values() if wanted is None else [infos[n] for n in wanted if n in infos]
             waiting = any(s.status == "pending" for s in relevant) or (
                 self._connectors_pending and (wanted is None or bool(wanted - set(infos))))
             if not waiting or time.monotonic() >= deadline:
-                return
+                break
             time.sleep(0.25)
             self._turn("warm")
+            self._maybe_clear()
+        if self._stale_servers():
+            self._turn("refresh")
+            self._maybe_clear()
+
+    def _stale_servers(self) -> list[str]:
+        """Connected servers with no tool in the last `tools[]`: they connected after that request."""
+        _, names, _ = self.conversation.snapshot()
+        return [n for n, s in self._infos().items()
+                if s.status == "connected" and not any(t.startswith(wire_prefix(n)) for t in names)]
 
     def _clear(self) -> None:
         state = self.state
         self.state = WorkerState.CLEARING
         started = time.monotonic()
         with self._cv:
-            seen = len(self._results)
             resets = self.resets
-        self._write({"type": "user", "message": {"role": "user", "content": "/clear"}})
-        self._wait(lambda: len(self._results) > seen and self.resets > resets, "/clear", self.timeout)
-        with self._cv:
-            result = self._results[seen]
-        if result.get("is_error"):
+        try:
+            result = self._send_user("/clear", "/clear")
+            self._wait(lambda: self.resets > resets, "/clear reset", self.timeout)
+            self._check_evidence()
+            if result.get("is_error"):
+                raise WorkerError(f"/clear failed: {json.dumps(result, default=str)[:500]}")
+        except BaseException:
             self.state = WorkerState.BROKEN
-            raise WorkerError(f"/clear failed: {json.dumps(result)[:500]}")
+            raise
         self.clears += 1
         self.turns_since_clear = 0
         self.bytes_since_clear = 0
         self.last_clear_seconds = time.monotonic() - started
         self.state = state
+
+    def _maybe_clear(self) -> None:
+        if self.turns_since_clear >= self.clear_after_turns or self.bytes_since_clear > self.clear_after_bytes:
+            self._clear()
 
     def clear(self) -> float:
         """Reset the conversation in place with `/clear` (MCP servers stay connected). Return the seconds it took."""
@@ -1015,7 +1231,9 @@ class Worker:
             self._require_ready()
             started = time.monotonic()
             self._turn("ping")
-            return time.monotonic() - started
+            elapsed = time.monotonic() - started
+            self._maybe_clear()
+            return elapsed
 
     def _require_ready(self) -> None:
         if self.state is not WorkerState.READY:
@@ -1025,30 +1243,40 @@ class Worker:
 
     def servers(self) -> list[ServerInfo]:
         """Every MCP server of this profile with its last known status."""
-        with self._cv:
-            merged = dict(self._init_servers) | self._status_servers
+        merged = self._infos()
         return [merged[name] for name in sorted(merged)]
+
+    def _owner(self, wire: str, infos: Mapping[str, ServerInfo]) -> str | None:
+        """The one server whose prefix owns `wire`; None when none or several (ambiguous) do."""
+        owners = [n for n in infos if wire.startswith(wire_prefix(n))]
+        if not owners:
+            return None
+        longest = max(len(wire_prefix(n)) for n in owners)
+        best = [n for n in owners if len(wire_prefix(n)) == longest]
+        return best[0] if len(best) == 1 else None
 
     def tool_specs(self, server: str | None = None) -> list[ToolSpec]:
         """Full input schemas of the tools Claude Code offered in the last turn (MCP tools and enabled built-ins)."""
-        with self.conversation.lock:
-            raw_tools = dict(self.conversation.raw_tools)
-        with self._cv:
-            server_names = sorted(set(self._init_servers) | set(self._status_servers), key=len, reverse=True)
-            infos = dict(self._init_servers) | self._status_servers
+        _, _, raw_tools = self.conversation.snapshot()
+        infos = self._infos()
         specs: list[ToolSpec] = []
         for wire, raw in sorted(raw_tools.items()):
-            owner = next((n for n in server_names if wire.startswith(wire_prefix(n))), None)
-            if owner is None and wire.startswith("mcp__"):
+            if wire.startswith("mcp__"):
+                owner = self._owner(wire, infos)
+                if owner is None:
+                    continue
+                name = wire.removeprefix(wire_prefix(owner))
+            elif wire in self.conversation.builtins:
+                owner, name = "", wire
+            else:
                 continue
-            name = wire.removeprefix(wire_prefix(owner)) if owner else wire
-            if server is not None and (owner or "") != server:
+            if server is not None and owner != server:
                 continue
             schema = raw.get("input_schema")
             read_only = None
-            if owner and infos.get(owner) and infos[owner].read_only_tools:
+            if owner and infos[owner].read_only_tools:
                 read_only = name in infos[owner].read_only_tools
-            specs.append(ToolSpec(owner or "", name, wire, str(raw.get("description") or ""),
+            specs.append(ToolSpec(owner, name, wire, str(raw.get("description") or ""),
                                   schema if isinstance(schema, dict) else {}, read_only))
         return specs
 
@@ -1057,52 +1285,72 @@ class Worker:
 
     # -- calls --
 
+    def _reject(self, call: Call, infos: Mapping[str, ServerInfo], names: frozenset[str]) -> str | None:
+        """Why `call` must not be dispatched, checked against the exact server identity and enabled built-ins."""
+        reason = None
+        if not call.server:
+            if resolve_wire_name(call, names, self.conversation.builtins) is None:
+                reason = unavailable_reason(call, infos, names, self.config_dir, self.builtin_tools)
+        else:
+            info = infos.get(call.server)
+            twins = [n for n in infos if n != call.server and sanitize_name(n) == sanitize_name(call.server)]
+            if info is None or twins or info.status != "connected" or resolve_wire_name(call, names) is None:
+                reason = unavailable_reason(call, infos, names, self.config_dir, self.builtin_tools)
+        return reason
+
     def call_each(self, calls: Sequence[Call]) -> list[Answer | ToolFailed]:
         """Run `calls` in parallel in one turn. A failed call gives a ToolFailed in its place."""
         if not calls:
             return []
         with self._lock:
             self._require_ready()
-            planned: list[_Planned] = []
-            for c in calls:
+            payloads = [json.dumps(dict(c.input)) for c in calls]  # a non-JSON input fails here, before any turn
+            unsettled = {c.server for c in calls if c.server and self._infos().get(c.server, ServerInfo("", "pending")).status == "pending"}
+            if unsettled:
+                self._settle(unsettled)
+            infos = self._infos()
+            _, names, _ = self.conversation.snapshot()
+            answers: list[Answer | ToolFailed | None] = [None] * len(calls)
+            planned: list[tuple[int, _Planned]] = []
+            for index, (c, payload) in enumerate(zip(calls, payloads, strict=True)):
+                reason = self._reject(c, infos, names)
+                if reason is not None:
+                    answers[index] = ToolFailed(c, reason)
+                    continue
                 self._call_counter += 1
-                # Serialize on the caller's thread so a non-JSON input fails now instead of inside the turn.
-                planned.append(_Planned(f"toolu_cmcp_{self._call_counter}", c, json.dumps(dict(c.input))))
-            pending = {c.server for c in calls if c.server and self._status(c.server) in ("pending", None)}
-            if pending:
-                self._settle(pending)
-            token = f"[turn {secrets.token_hex(6)}]"
-            self.conversation.plan(token, planned)
-            self.state = WorkerState.IN_FLIGHT
-            try:
-                self._turn(token)
-            finally:
-                outcomes = self.conversation.take(p.call_id for p in planned)
-                if self.state is WorkerState.IN_FLIGHT:
-                    self.state = WorkerState.READY
-            answers: list[Answer | ToolFailed] = []
-            with self._cv:
-                infos = dict(self._init_servers) | self._status_servers
-            names = self.conversation.tool_names
-            for p in planned:
-                outcome = outcomes[p.call_id]
-                if isinstance(outcome, Answer | ToolFailed):
-                    answers.append(outcome)
-                elif isinstance(outcome, Call):
-                    answers.append(ToolFailed(p.call, unavailable_reason(p.call, infos, names, self.config_dir, self.builtin_tools)))
-                else:
-                    answers.append(ToolFailed(p.call, "Claude Code returned no tool_result for this call"))
-            self.calls_made += len(planned)
-            self.bytes_since_clear += sum(len(p.payload) for p in planned) + sum(
-                len(a) + sum(len(i.data) for i in a.images) if isinstance(a, Answer) else len(a.reason) for a in answers)
-            if self.turns_since_clear >= self.clear_after_turns or self.bytes_since_clear > self.clear_after_bytes:
-                self._clear()
-            return answers
+                planned.append((index, _Planned(f"toolu_cmcp_{self._call_counter}", c, payload)))
+            if planned:
+                self._dispatch(planned, answers)
+            self._maybe_clear()
+            return [a for a in answers if a is not None]
 
-    def _status(self, server: str) -> str | None:
-        with self._cv:
-            info = self._status_servers.get(server) or self._init_servers.get(server)
-        return info.status if info else None
+    def _dispatch(self, planned: Sequence[tuple[int, _Planned]], answers: list[Answer | ToolFailed | None]) -> None:
+        token = f"[turn {secrets.token_hex(6)}]"
+        self.conversation.plan(token, [p for _, p in planned])
+        self.state = WorkerState.IN_FLIGHT
+        try:
+            self._turn(token)
+        finally:
+            outcomes = self.conversation.take(p.call_id for _, p in planned)
+        missing = [p.call for _, p in planned if outcomes[p.call_id] is None]
+        if missing:
+            self.state = WorkerState.BROKEN
+            raise WorkerError(f"Claude Code returned no tool_result for {len(missing)} dispatched call(s): "
+                              f"{', '.join(f'{c.server}/{c.tool}' for c in missing)}")
+        self.state = WorkerState.READY
+        _, names, _ = self.conversation.snapshot()
+        infos = self._infos()
+        for index, p in planned:
+            outcome = outcomes[p.call_id]
+            if isinstance(outcome, Call):
+                answers[index] = ToolFailed(p.call, unavailable_reason(p.call, infos, names, self.config_dir, self.builtin_tools))
+            elif outcome is not None:
+                answers[index] = outcome
+            self.calls_made += 1
+            self.bytes_since_clear += len(p.payload.encode())
+            answer = answers[index]
+            if answer is not None:
+                self.bytes_since_clear += answer_bytes(answer)
 
     def call_many(self, calls: Sequence[Call]) -> list[Answer]:
         """Run `calls` in parallel in one turn. Raises the first ToolFailed."""
@@ -1132,7 +1380,7 @@ class Worker:
             "state": str(self.state), "turns": self.turns, "calls": self.calls_made, "clears": self.clears,
             "boot_seconds": round(self.boot_seconds, 3), "last_clear_seconds": round(self.last_clear_seconds, 3),
             "main_requests": convo.main_requests, "side_requests": convo.side_requests,
-            "webfetch_echoes": convo.webfetch_echoes, "message_counts": list(convo.message_counts[-5:]),
-            "served_by_anthropic": self.served_by_anthropic, "total_cost_usd": max(self.costs, default=0.0),
-            "claude_code_version": self.claude_code_version,
+            "webfetch_echoes": convo.webfetch_echoes, "message_counts": list(convo.message_counts)[-5:],
+            "served_by_anthropic": self.served_by_anthropic, "results_seen": self.results_seen,
+            "total_cost_usd": self.total_cost_usd, "claude_code_version": self.claude_code_version,
         }

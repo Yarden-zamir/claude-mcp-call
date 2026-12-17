@@ -11,18 +11,28 @@
 """
 
 import argparse
-import http.server
 import json
 import os
 import subprocess
 import sys
-import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from .engine import ISOLATION_ENV, MODEL_PATH, Call, ModelWasCalled, ToolFailed, Worker, child_env
+from .engine import (
+    ISOLATION_ENV,
+    MODEL_PATH,
+    BoundedHandler,
+    Call,
+    LoopbackServer,
+    ModelWasCalled,
+    ToolFailed,
+    Worker,
+    WorkerError,
+    child_env,
+)
 
 __all__ = ["VerifyFailed", "VerifyReport", "main", "verify"]
 
@@ -41,32 +51,26 @@ class _Trap:
     """A loopback server that records every request and refuses it."""
 
     def __init__(self) -> None:
-        self.hits: list[str] = []
+        self.hits: list[tuple[str, str]] = []
         hits = self.hits
 
-        class Handler(http.server.BaseHTTPRequestHandler):
+        class Handler(BoundedHandler):
             def refuse(self) -> None:
-                hits.append(f"{self.command} {self.path}")
-                self.send_response(503)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
+                hits.append((self.command, self.path))
+                self.close_connection = True
+                self.send_bytes(503, "text/plain", b"")
 
             do_GET = do_POST = do_HEAD = refuse
 
-            def log_message(self, format: str, *args: object) -> None:
-                pass
-
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self._server.daemon_threads = True
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
-        self.url = f"http://127.0.0.1:{self._server.server_port}"
+        self.server = LoopbackServer(Handler, "cmcp-trap")
+        self.url = self.server.url
 
     def model_hits(self) -> list[str]:
-        return [h for h in self.hits if MODEL_PATH in h]
+        """Exactly `POST /v1/messages` (any query); token counting and other routes do not count."""
+        return [f"{c} {p}" for c, p in self.hits if c == "POST" and urlsplit(p).path == MODEL_PATH]
 
     def close(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
+        self.server.close()
 
 
 def _check_trap(trap: _Trap, config_dir: Path | None, claude: Sequence[str], say: Callable[[str], None],
@@ -93,6 +97,18 @@ def _check_trap(trap: _Trap, config_dir: Path | None, claude: Sequence[str], say
     trap.hits.clear()
 
 
+def _require_zero(worker: Worker, trap: _Trap) -> None:
+    """The evidence the worker already enforces per turn, checked again as a whole."""
+    if trap.hits:
+        raise ModelWasCalled(f"the worker sent requests to the trap: {trap.hits}")
+    if worker.served_by_anthropic is not False or not worker.inits_seen:
+        raise ModelWasCalled(f"no explicit served_by_anthropic=false (got {worker.served_by_anthropic!r})")
+    if not worker.results_seen or worker.total_cost_usd != 0:
+        raise ModelWasCalled(f"cost evidence missing or non-zero: {worker.results_seen} results, total_cost_usd={worker.total_cost_usd}")
+    if not worker.conversation.main_requests:
+        raise VerifyFailed("the worker's fake model server received no request")
+
+
 def verify(probe: Call | None = None, *, config_dir: str | os.PathLike[str] | None = None, deny: Sequence[str] = (),
            connect_timeout: float = 30.0, claude: Sequence[str] = ("claude",), say: Callable[[str], None] = print,
            env: Mapping[str, str] | None = None) -> VerifyReport:
@@ -116,12 +132,7 @@ def verify(probe: Call | None = None, *, config_dir: str | os.PathLike[str] | No
         with Worker(config_dir=profile, deny=deny, connect_timeout=connect_timeout, claude=claude, env=base) as worker:
             report.timings["boot_seconds"] = time.monotonic() - started
             stats = worker.stats()
-            if trap.hits:
-                raise ModelWasCalled(f"the worker sent requests to the trap: {trap.hits}")
-            if worker.served_by_anthropic is not False:
-                raise ModelWasCalled(f"system:init served_by_anthropic={worker.served_by_anthropic!r}")
-            if not worker.conversation.main_requests:
-                raise VerifyFailed("the worker's fake model server received no request")
+            _require_zero(worker, trap)
             connected = sorted(s.name for s in worker.servers() if s.status == "connected")
             ok(f"2. ok worker: served_by_anthropic=false, 0 trap requests, {stats['main_requests']} local model "
                f"requests, boot {report.timings['boot_seconds']:.2f}s, {len(connected)} connected server(s), "
@@ -148,7 +159,7 @@ def verify(probe: Call | None = None, *, config_dir: str | os.PathLike[str] | No
                 raise VerifyFailed(f"servers disconnected after /clear: {sorted(set(connected) - set(still))}")
             report.timings["clear_seconds"] = clear_seconds
             ok(f"3. ok /clear: messages[] {baseline} -> {grown} -> {after} in {clear_seconds:.3f}s; "
-               f"{len(still)} server(s) still connected, none reconnected")
+               f"all {len(still)} connected server(s) still connected after /clear")
 
             if probe is not None:
                 started = time.monotonic()
@@ -162,13 +173,10 @@ def verify(probe: Call | None = None, *, config_dir: str | os.PathLike[str] | No
                 ok(f"4. ok probe: ListMcpResourcesTool {len(resources)} chars in {report.timings['list_resources_seconds']:.2f}s; "
                    f"{probe.server}/{probe.tool} {len(answer)} chars, {len(answer.images)} image(s) in "
                    f"{report.timings['probe_seconds']:.2f}s")
-            if trap.hits:
-                raise ModelWasCalled(f"the worker sent requests to the trap: {trap.hits}")
-            cost = max(worker.costs, default=0.0)
-            if cost:
-                raise ModelWasCalled(f"Claude Code reported total_cost_usd={cost}")
-            ok(f"ok: $0 (total_cost_usd=0 over {worker.turns} turns, 0 trap requests, "
-               f"Claude Code {worker.claude_code_version})")
+            _require_zero(worker, trap)
+            ok(f"ok: $0 ({worker.results_seen} results all reported total_cost_usd=0, {worker.inits_seen} system:init "
+               f"events all said served_by_anthropic=false, {worker.conversation.main_requests} local model requests, "
+               f"0 trap requests, Claude Code {worker.claude_code_version})")
     finally:
         trap.close()
     return report
@@ -189,6 +197,6 @@ def main(argv: Sequence[str] | None = None) -> None:
     probe = Call(args.server, args.tool, json.loads(args.input)) if args.server else None
     try:
         verify(probe, config_dir=args.profile, deny=args.deny, connect_timeout=args.connect_timeout)
-    except (VerifyFailed, ModelWasCalled, ToolFailed) as exc:
+    except (VerifyFailed, ModelWasCalled, ToolFailed, WorkerError) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         raise SystemExit(1) from None

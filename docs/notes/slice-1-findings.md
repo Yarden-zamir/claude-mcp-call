@@ -19,13 +19,23 @@ Live observations that shaped `engine.py`. Re-check them after each Claude Code 
   baseline of 2 (user message + trailing `role: "system"` message). No MCP server reconnects.
 - Requests can end with a `role: "system"` message; find the current turn by the last `role: "user"` message.
 - Fake usage of 0 tokens makes `total_cost_usd` exactly 0 on every `result` (1 token gave 6e-07).
+- The worker enforces this evidence on every turn: each model turn must reach the local fake server, every
+  `system:init` must carry `served_by_anthropic: false`, and every `result` (including `/clear`) must carry a
+  numeric `total_cost_usd` of 0. A violation, a failed turn or a dispatched call without a `tool_result` makes
+  the worker BROKEN.
 
 ## Tool results
 
 - Large results (seen: 195 KB Bash output) arrive as `<persisted-output>` pointing at
-  `~/.claude/projects/<cwd slug>/<session>/tool-results/*.txt`; the file is read while the session lives.
-- A per-run random cwd left one empty `~/.claude/projects/<slug>` folder per worker, so workers without `cwd`
-  share `$XDG_CACHE_HOME/claude-mcp-call/workdir`.
+  `~/.claude/projects/<cwd slug>/<conversation id>/tool-results/*.txt`. The conversation id is stable until
+  `/clear` but appears in **no** stream event, header or `metadata` (not `session_id`, not
+  `new_conversation_id`). Claude Code deletes the conversation folder on exit and leaves the empty slug folder.
+- So a worker proves a spill file is its own by location, not by id: each worker without `cwd` runs in its own
+  0700 folder `$XDG_CACHE_HOME/claude-mcp-call/workdir/<random>`, which gives it a unique project slug. Only
+  conversation folders under that slug created after start are read. Files elsewhere keep the original
+  `<persisted-output>` text (or the inline image). `close()` removes the private folder and the slug folder when
+  they are empty. With `cwd`, the slug is shared with other sessions in that project; folders present at start
+  are excluded, but a concurrent session started later in the same project is not distinguishable.
 
 ## WebFetch
 

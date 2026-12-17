@@ -42,8 +42,11 @@ with Worker() as w:                                   # one warm `claude -p` pro
   exact `claude mcp login` command).
 - Images come back on `Answer.images` (lossless when Claude Code saved the original). Outputs that Claude Code
   spills to `<persisted-output>` are read back in full.
-- History stays small: after 20 turns or 50 KB of payload the worker sends `/clear` (about 0.01 s, MCP servers
-  stay connected).
+- History stays small: after 20 turns (any kind) or 50 KB of encoded payload the worker sends `/clear` (about
+  0.01 s, MCP servers stay connected).
+- Every turn must reach the local fake model, report `served_by_anthropic: false` and cost exactly $0. Otherwise
+  the worker raises `ModelWasCalled` and refuses further calls (state BROKEN), as it does for a failed turn or a
+  missing `tool_result`. Ordinary tool errors come back as `ToolFailed` and the worker stays usable.
 
 Optional config: `~/.config/claude-mcp-call/config.json` (`profiles`, `default_profile`, `aliases`, `deny`,
 `read_only`, `watches`, with `${ENV_VAR}` expansion). Profiles are discovered from `~/.claude`, `~/.claude-*`

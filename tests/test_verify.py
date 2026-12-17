@@ -12,6 +12,8 @@ def test_verify_offline_with_fake_claude(fake_claude: tuple[str, ...]) -> None:
     assert [line.split()[0] for line in report.checks] == ["1.", "2.", "3.", "4.", "ok:"]
     assert "served_by_anthropic=false, 0 trap requests" in report.checks[1]
     assert "messages[] 2 -> " in report.checks[2] and "-> 2 in" in report.checks[2]
+    assert "still connected after /clear" in report.checks[2] and "reconnect" not in report.checks[2]
+    assert "results all reported total_cost_usd=0" in report.checks[4]
     assert report.timings["probe_seconds"] >= 0
     assert lines == report.checks
 
@@ -25,3 +27,30 @@ def test_verify_fails_when_claude_ignores_the_trap(fake_claude: tuple[str, ...],
 def test_main_rejects_half_a_probe() -> None:
     with pytest.raises(SystemExit):
         main(["--verify", "server-only"])
+
+
+def test_trap_counts_only_post_v1_messages() -> None:
+    import urllib.error
+    import urllib.request
+
+    from claude_mcp_call.verify import _Trap
+
+    trap = _Trap()
+    try:
+        for path, method in (("/v1/messages/count_tokens", "POST"), ("/v1/messages", "GET"), ("/v1/messagesx", "POST"),
+                             ("/v1/messages?beta=true", "POST")):
+            req = urllib.request.Request(trap.url + path, data=b"{}" if method == "POST" else None, method=method)
+            with pytest.raises(urllib.error.HTTPError):
+                urllib.request.urlopen(req, timeout=5)
+        assert len(trap.hits) == 4
+        assert trap.model_hits() == ["POST /v1/messages?beta=true"]
+    finally:
+        trap.close()
+
+
+def test_verify_fails_on_cost_evidence(fake_claude: tuple[str, ...], monkeypatch: pytest.MonkeyPatch) -> None:
+    from claude_mcp_call import ModelWasCalled
+
+    monkeypatch.setenv("FAKE_COST", "missing")
+    with pytest.raises(ModelWasCalled, match="numeric total_cost_usd"):
+        verify(claude=fake_claude, say=lambda _: None, connect_timeout=2)

@@ -1,6 +1,9 @@
 import base64
 import json
-import tempfile
+import socket
+import threading
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -8,17 +11,22 @@ import pytest
 
 from claude_mcp_call.engine import (
     Answer,
+    BoundedHandler,
     Call,
     Conversation,
     FakeModelServer,
+    LoopbackServer,
     ServerInfo,
     ToolFailed,
     _Planned,
     build_command,
     build_settings,
     child_env,
+    inspect_command,
     login_command,
+    neutral_cwd,
     parse_tool_result,
+    private_dir,
     resolve_wire_name,
     sanitize_name,
     text_sse,
@@ -29,7 +37,6 @@ from claude_mcp_call.engine import (
 )
 
 SENTINEL = "claude-mcp-call:test"
-ROOTS = (Path(tempfile.gettempdir()).resolve(),)
 
 
 def sse_events(raw: bytes) -> list[dict]:
@@ -92,8 +99,13 @@ def test_wire_names_and_login_command() -> None:
     assert resolve_wire_name(Call("a", "my.tool", {}), tools) == "mcp__a__my_tool"
     assert resolve_wire_name(Call("", "WebFetch", {}), tools) == "WebFetch"
     assert resolve_wire_name(Call("", "Bash", {}), tools) is None
+    assert resolve_wire_name(Call("", "mcp__a__my_tool", {}), tools) is None
+    assert resolve_wire_name(Call("", "WebFetch", {}), tools, builtins=["ListMcpResourcesTool"]) is None
     assert login_command("atuin") == "claude mcp login atuin"
-    assert login_command("claude.ai Microsoft 365", "/p/w") == 'CLAUDE_CONFIG_DIR="/p/w" claude mcp login "claude.ai Microsoft 365"'
+    assert login_command("claude.ai Example Docs", "/p/my profile") == (
+        "CLAUDE_CONFIG_DIR='/p/my profile' claude mcp login 'claude.ai Example Docs'")
+    assert login_command("$(rm -rf ~)") == "claude mcp login '$(rm -rf ~)'"
+    assert inspect_command("a'b", "/p") == "CLAUDE_CONFIG_DIR=/p claude mcp get 'a'\"'\"'b'"
 
 
 def test_unavailable_reasons_are_actionable() -> None:
@@ -103,11 +115,15 @@ def test_unavailable_reasons_are_actionable() -> None:
     }
     names = ["mcp__ok__read"]
     assert "claude mcp login auth" in unavailable_reason(Call("auth", "t", {}), servers, names)
-    assert "HTTP 502" in unavailable_reason(Call("bad", "t", {}), servers, names)
+    failed = unavailable_reason(Call("bad", "t", {}), servers, names, "/p/work dir")
+    assert "HTTP 502" in failed and "CLAUDE_CONFIG_DIR='/p/work dir' claude mcp get bad" in failed
     assert "still connecting" in unavailable_reason(Call("wait", "t", {}), servers, names)
     assert "no tool 'x' (tools: read)" in unavailable_reason(Call("ok", "x", {}), servers, names)
     assert "not configured" in unavailable_reason(Call("ghost", "x", {}), servers, names)
     assert "builtin_tools=['Bash']" in unavailable_reason(Call("", "Bash", {}), servers, names)
+    assert "MCP wire name" in unavailable_reason(Call("", "mcp__ok__read", {}), servers, names)
+    twins = {"claude.ai Echo": ServerInfo("claude.ai Echo", "connected"), "claude_ai_Echo": ServerInfo("claude_ai_Echo", "connected")}
+    assert "ambiguous" in unavailable_reason(Call("claude.ai Echo", "t", {}), twins, ["mcp__claude_ai_Echo__t"])
 
 
 # --- fake model wire format and conversation state machine ---
@@ -129,7 +145,7 @@ def main_body(*messages: dict, tools: list[str] | None = None) -> bytes:
 
 
 def test_conversation_turn_state_machine() -> None:
-    convo = Conversation(SENTINEL, ROOTS)
+    convo = Conversation(SENTINEL)
     call = Call("a", "t", {"q": 1})
     convo.plan("[turn 1]", [_Planned("toolu_1", call, '{"q": 1}'), _Planned("toolu_2", Call("a", "missing", {}), "{}")])
     user = {"role": "user", "content": [{"type": "text", "text": f"{SENTINEL} [turn 1]"}]}
@@ -147,12 +163,12 @@ def test_conversation_turn_state_machine() -> None:
     assert out["toolu_1"] == "A" and isinstance(out["toolu_1"], Answer)
     assert out["toolu_2"] == Call("a", "missing", {})
     assert out["toolu_3"] is None
-    assert convo.main_requests == 2 and convo.message_counts == [2, 4]
+    assert convo.main_requests == 2 and list(convo.message_counts) == [2, 4]
     assert convo.tool_names == {"mcp__a__t"}
 
 
 def test_conversation_side_requests_and_routes() -> None:
-    convo = Conversation(SENTINEL, ROOTS, webfetch_echo=True)
+    convo = Conversation(SENTINEL, webfetch_echo=True)
     page = "\nWeb page content:\n---\n# Title\n\nbody\n---\n\nraw\n\nProvide a concise response based only on the content above. x\n"
     body = json.dumps({"stream": False, "messages": [{"role": "user", "content": page}]}).encode()
     code, kind, raw = convo.handle("/v1/messages", body)
@@ -174,7 +190,7 @@ def test_webfetch_markdown_variants() -> None:
 
 
 def test_fake_model_server_is_loopback_http() -> None:
-    server = FakeModelServer(Conversation(SENTINEL, ROOTS))
+    server = FakeModelServer(Conversation(SENTINEL))
     try:
         assert server.url.startswith("http://127.0.0.1:")
         req = urllib.request.Request(server.url + "/v1/messages", data=main_body({"role": "user", "content": "side"}))
@@ -189,21 +205,27 @@ def test_fake_model_server_is_loopback_http() -> None:
 
 
 def test_persisted_output_unwrap(tmp_path: Path) -> None:
+    def mine(path: Path) -> bool:
+        return path.is_relative_to(tmp_path.resolve())
+
     saved = tmp_path / "out.txt"
     saved.write_text("x" * 60_000)
     wrapped = f"<persisted-output>\nOutput too large. Full output saved to: {saved}\n\nPreview\n</persisted-output>"
-    blocks = unwrap_persisted(wrapped, (tmp_path.resolve(),))
+    blocks = unwrap_persisted(wrapped, mine)
     assert blocks == [{"type": "text", "text": "x" * 60_000}]
-    assert unwrap_persisted(wrapped, (Path("/nonexistent-root"),)) is None
+    assert unwrap_persisted(wrapped, lambda p: False) is None
     saved.write_text(json.dumps([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]))
-    assert unwrap_persisted(wrapped, (tmp_path.resolve(),)) == [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    assert unwrap_persisted(wrapped, mine) == [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
     saved.write_text(json.dumps([{"id": 1}]))
-    assert unwrap_persisted(wrapped, (tmp_path.resolve(),)) == [{"type": "text", "text": '[{"id": 1}]'}]
-    answer = parse_tool_result(Call("s", "t", {}), "mcp__s__t", {"content": wrapped}, (tmp_path.resolve(),))
+    assert unwrap_persisted(wrapped, mine) == [{"type": "text", "text": '[{"id": 1}]'}]
+    answer = parse_tool_result(Call("s", "t", {}), "mcp__s__t", {"content": wrapped}, mine)
     assert answer == '[{"id": 1}]'
 
 
 def test_images_lossless_and_base64(tmp_path: Path) -> None:
+    def mine(path: Path) -> bool:
+        return path.is_relative_to(tmp_path.resolve())
+
     original = tmp_path / "shot.png"
     original.write_bytes(b"ORIGINAL")
     lossy = base64.b64encode(b"LOSSY").decode()
@@ -214,27 +236,110 @@ def test_images_lossless_and_base64(tmp_path: Path) -> None:
         {"type": "image", "source": {"type": "base64", "media_type": "image/webp", "data": lossy}},
         {"type": "text", "text": "done"},
     ]}
-    answer = parse_tool_result(Call("s", "t", {}), "mcp__s__t", block, (tmp_path.resolve(),))
+    answer = parse_tool_result(Call("s", "t", {}), "mcp__s__t", block, mine)
     assert isinstance(answer, Answer)
     assert answer == "see done"
     assert [(i.media_type, i.data) for i in answer.images] == [("image/png", b"ORIGINAL"), ("image/webp", b"LOSSY")]
 
 
 def test_tool_result_error_and_empty_placeholder() -> None:
-    failed = parse_tool_result(Call("s", "t", {"a": 1}), "mcp__s__t", {"is_error": True, "content": "boom"}, ROOTS)
+    failed = parse_tool_result(Call("s", "t", {"a": 1}), "mcp__s__t", {"is_error": True, "content": "boom"})
     assert isinstance(failed, ToolFailed) and failed.reason == "boom" and "s/t" in str(failed)
-    empty = parse_tool_result(Call("s", "t", {}), "mcp__s__t", {"content": "(mcp__s__t completed with no output)"}, ROOTS)
+    empty = parse_tool_result(Call("s", "t", {}), "mcp__s__t", {"content": "(mcp__s__t completed with no output)"})
     assert empty == "" and isinstance(empty, Answer)
 
 
 @pytest.mark.parametrize("bad", [None, 5, [{"type": "image", "source": {"type": "base64", "data": "!!"}}]])
 def test_tool_result_tolerates_odd_content(bad: object) -> None:
-    assert parse_tool_result(Call("s", "t", {}), "w", {"content": bad}, ROOTS) == ""
+    assert parse_tool_result(Call("s", "t", {}), "w", {"content": bad}) == ""
 
 
-def test_neutral_cwd_is_stable_and_private(tmp_path: Path) -> None:
-    from claude_mcp_call.engine import neutral_cwd
-
+def test_neutral_cwd_and_cache_are_private_even_when_they_exist(tmp_path: Path) -> None:
+    cache = tmp_path / "claude-mcp-call"
+    cache.mkdir(mode=0o755)
+    cache.chmod(0o755)
+    (cache / "workdir").mkdir(mode=0o755)
+    (cache / "workdir").chmod(0o755)
     first = neutral_cwd({"XDG_CACHE_HOME": str(tmp_path)})
-    assert first == tmp_path / "claude-mcp-call" / "workdir" == neutral_cwd({"XDG_CACHE_HOME": str(tmp_path)})
-    assert first.stat().st_mode & 0o077 == 0
+    assert first == cache / "workdir" == neutral_cwd({"XDG_CACHE_HOME": str(tmp_path)})
+    assert cache.stat().st_mode & 0o777 == 0o700
+    assert first.stat().st_mode & 0o777 == 0o700
+    fresh = private_dir(tmp_path / "new" / "dir")
+    assert fresh.stat().st_mode & 0o777 == 0o700
+
+
+def test_private_dir_refuses_a_symlink(tmp_path: Path) -> None:
+    from claude_mcp_call import WorkerError
+
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+    with pytest.raises(WorkerError, match="real directory"):
+        private_dir(tmp_path / "link")
+
+
+def test_unverified_origin_keeps_original_text_and_inline_image(tmp_path: Path) -> None:
+    saved = tmp_path / "out.txt"
+    saved.write_text("SECRET FILE")
+    wrapped = f"<persisted-output>\nOutput too large. Full output saved to: {saved}\n</persisted-output>"
+    assert parse_tool_result(Call("s", "t", {}), "w", {"content": wrapped}) == wrapped
+    other = tmp_path / "other.png"
+    other.write_bytes(b"NOT OURS")
+    lossy = base64.b64encode(b"LOSSY").decode()
+    block = {"content": [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": lossy}},
+                         {"type": "text", "text": f"[Image: source: {other}]"}]}
+    answer = parse_tool_result(Call("s", "t", {}), "w", block)
+    assert isinstance(answer, Answer) and [(i.media_type, i.data) for i in answer.images] == [("image/jpeg", b"LOSSY")]
+
+
+def test_message_count_history_is_bounded() -> None:
+    convo = Conversation(SENTINEL)
+    user = {"role": "user", "content": f"{SENTINEL} x"}
+    for _ in range(200):
+        convo.handle("/v1/messages", main_body(user))
+    assert len(convo.message_counts) == 64 and convo.main_requests == 200
+
+
+def _handler_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if "process_request_thread" in t.name]
+
+
+@pytest.mark.parametrize("partial", [b"", b"POST /v1/messages HTTP/1.1\r\nContent-Length: 100\r\n\r\nabc"])
+def test_loopback_close_drops_idle_and_unfinished_connections(partial: bytes) -> None:
+    server = FakeModelServer(Conversation(SENTINEL))
+    loopback = server.server
+    client = socket.create_connection(("127.0.0.1", loopback.server_port), timeout=5)
+    try:
+        if partial:
+            client.sendall(partial)
+        deadline = time.monotonic() + 5
+        while loopback.open_connections() == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert loopback.open_connections() == 1 and _handler_threads()
+        server.close()
+        assert client.recv(1024) == b""  # EOF: the server closed the accepted socket
+        deadline = time.monotonic() + 5
+        while _handler_threads() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not _handler_threads()
+        assert loopback.open_connections() == 0
+    finally:
+        client.close()
+
+
+def test_loopback_rejects_bad_lengths() -> None:
+    class Handler(BoundedHandler):
+        def do_POST(self) -> None:
+            body = self.read_body()
+            if body is not None:
+                self.send_bytes(200, "text/plain", body)
+
+    server = LoopbackServer(Handler)
+    try:
+        for length, code in (("-5", 400), ("nope", 400), (str(70 * 1024 * 1024), 413)):
+            req = urllib.request.Request(server.url + "/x", data=b"", headers={"Content-Length": length}, method="POST")
+            with pytest.raises(urllib.error.HTTPError) as info:
+                urllib.request.urlopen(req, timeout=5)
+            assert info.value.code == code
+    finally:
+        server.close()

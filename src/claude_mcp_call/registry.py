@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Config, Profile
-from .engine import ServerInfo, ToolSpec, login_command
+from .engine import ServerInfo, ToolSpec, inspect_command, login_command
 
 __all__ = [
     "Registry",
@@ -95,8 +95,7 @@ def diagnose(info: ServerInfo, profile: Profile | None = None) -> str | None:
             return f"{info.name}{where} needs login: run `{login_command(info.name, config_dir)}`"
         case "failed":
             detail = f" ({info.error})" if info.error else ""
-            prefix = f"CLAUDE_CONFIG_DIR={json.dumps(str(config_dir))} " if config_dir else ""
-            return f"{info.name}{where} failed to connect{detail}; inspect it with `{prefix}claude mcp get {json.dumps(info.name)}`"
+            return f"{info.name}{where} failed to connect{detail}; inspect it with `{inspect_command(info.name, config_dir)}`"
         case "pending":
             return f"{info.name}{where} is still connecting; retry, or raise connect_timeout"
         case "disabled":
@@ -174,15 +173,16 @@ class Registry:
         )
 
     def _name_for(self, key: str) -> str | None:
-        """Alias, slug or exact name -> server name."""
-        target = self.config.aliases.get(key, key)
+        """Explicit alias, then advertised slug, then exact name -> server name. Slugs win over exact names so
+        every slug that `slugs()` advertises resolves back to its own server; an alias target is a name or slug."""
         names = {i.name for _, i in self._servers.values()}
-        if target in names:
-            return target
-        for name, slug in self.slugs().items():
-            if slug == target:
-                return name
-        return None
+        by_slug = {slug: name for name, slug in self.slugs().items()}
+        if key in self.config.aliases:
+            target = self.config.aliases[key]
+            return target if target in names else by_slug.get(target)
+        if key in by_slug:
+            return by_slug[key]
+        return key if key in names else None
 
     def resolve(self, key: str, profile: str | None = None) -> ServerEntry:
         """The entry for an alias, slug or name. Routes to the profile where it is connected; raises
