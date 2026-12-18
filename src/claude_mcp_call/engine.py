@@ -1184,6 +1184,11 @@ class Worker:
     def readers_alive(self) -> bool:
         return any(r.is_alive() for r in self._readers)
 
+    def alive(self) -> bool:
+        """True while the worker is READY and its Claude Code process still runs (it can die while idle)."""
+        proc = self._proc
+        return self.state is WorkerState.READY and proc is not None and proc.poll() is None
+
     def _is_own_artifact(self, path: Path) -> bool:
         """True for files in this worker's temp folder, or in a conversation folder that Claude Code created under
         this worker's `~/.claude/projects/<slug>` after the worker started. Claude Code names that folder with an

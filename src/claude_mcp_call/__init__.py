@@ -1,15 +1,19 @@
 """Call MCP tools, resources and Claude Code built-ins through Claude Code, with no model call.
 
-Layer 1 (this release slice): `Worker` drives one warm `claude -p` process over `stream-json` against a local
+`Client` is the API: it talks to a shared, auto-started daemon that keeps warm `claude -p` workers (or, with
+`daemon=False`, runs them in this process). Every worker drives Claude Code over `stream-json` against a local
 `127.0.0.1` fake `/v1/messages` server, so no request ever reaches a real model. `verify()` proves it.
 """
 
+from .client import Client, Server, Tool, call, call_each, call_many
 from .config import Config, ConfigError, Profile, discover_profiles, load_config, resolve_profile
+from .daemon import DaemonError, PoolSettings, stop_daemon
 from .engine import (
     Answer,
     Call,
     Image,
     ModelWasCalled,
+    OfferChanged,
     ServerInfo,
     ToolFailed,
     ToolSpec,
@@ -23,15 +27,21 @@ from .verify import VerifyFailed, VerifyReport, main, verify
 __all__ = [
     "Answer",
     "Call",
+    "Client",
     "Config",
     "ConfigError",
+    "DaemonError",
     "Image",
     "ModelWasCalled",
+    "OfferChanged",
+    "PoolSettings",
     "Profile",
     "Registry",
     "RegistryError",
+    "Server",
     "ServerEntry",
     "ServerInfo",
+    "Tool",
     "ToolFailed",
     "ToolSpec",
     "VerifyFailed",
@@ -39,10 +49,14 @@ __all__ = [
     "Worker",
     "WorkerError",
     "WorkerState",
+    "call",
+    "call_each",
+    "call_many",
     "derive_slug",
     "discover_profiles",
     "load_config",
     "main",
     "resolve_profile",
+    "stop_daemon",
     "verify",
 ]

@@ -16,6 +16,9 @@ FAKE_SKIP_INIT (no system:init), FAKE_STALE (send only older history). FAKE_CLEA
 /clear end with subtype error_during_execution. FAKE_ECHO_FAILED_TURNS="2,3" reports `echo` failed on those
 turns. FAKE_HELPER_PIDFILE starts a helper that inherits stdout/stderr and writes its pid there.
 `--mcp-config` files must exist (inline JSON is fine); their servers connect with one tool `hi`.
+Like Claude Code, servers named in the `--settings` file's `deniedMcpServers` are left out. A profile folder's
+`fake.json` (`{"extra": ["name"]}`) adds connected servers with one tool `hi` to that profile only. `echo/sleep`
+waits `seconds`; `echo/whoami` answers the profile folder (or `default`).
 """
 
 import base64
@@ -28,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.request
 import uuid
 from pathlib import Path
@@ -49,7 +53,8 @@ STALE_LISTS = os.environ.get("FAKE_STALE_LISTS") == "1"  # ...while mcp_status k
 CLEAR_RETAIN = os.environ.get("FAKE_CLEAR_RETAIN") == "1"  # /clear keeps the last user/assistant pair
 EXEC_LOG = os.environ.get("FAKE_EXEC_LOG")
 TRAP_HELPER_PIDFILE = os.environ.get("FAKE_TRAP_HELPER_PIDFILE")
-ECHO_TOOLS = ("echo", "image", "lossless", "big", "bigmcp", "outside", "forge", "fail", "empty", "drop", "turnfail")
+ECHO_TOOLS = ("echo", "image", "lossless", "big", "bigmcp", "outside", "forge", "fail", "empty", "drop", "turnfail", "sleep",
+              "whoami")
 TMP = Path(tempfile.gettempdir())
 SCHEMA = {"type": "object", "properties": {"text": {"type": "string"}}}
 
@@ -109,8 +114,16 @@ class Fake:
         self.fail_turn = False
         self.clears = 0
         self.extra: list[str] = []
+        self.denied: set[str] = set()
+        profile = Path(os.environ["CLAUDE_CONFIG_DIR"]) if os.environ.get("CLAUDE_CONFIG_DIR") else Path.home() / ".claude"
+        with contextlib.suppress(OSError, ValueError):
+            self.extra += list(json.loads((profile / "fake.json").read_text()).get("extra", []))
         args = iter(argv)
         for arg in args:
+            if arg == "--settings":
+                settings = json.loads(Path(next(args)).read_text())
+                self.denied = {d["serverName"] for d in settings.get("deniedMcpServers", [])}
+                continue
             if arg == "--mcp-config":
                 value = next(args)
                 if value.lstrip().startswith("{"):
@@ -127,7 +140,7 @@ class Fake:
         return self.turn >= BAD_FROM
 
     def outputs(self) -> Path:
-        root = Path(os.environ["CLAUDE_CONFIG_DIR"]) if os.environ.get("CLAUDE_CONFIG_DIR") else TMP / "fake-claude-home"
+        root = Path(os.environ["CLAUDE_CONFIG_DIR"]) if os.environ.get("CLAUDE_CONFIG_DIR") else Path.home() / ".claude"
         slug = re.sub(r"[^A-Za-z0-9]", "-", str(Path.cwd().resolve()))
         folder = root / "projects" / slug / self.conversation / "tool-results"
         folder.mkdir(parents=True, exist_ok=True)
@@ -140,6 +153,16 @@ class Fake:
         return bool(COLLIDE_FROM) and self.turn >= COLLIDE_FROM
 
     def statuses(self) -> list[dict]:
+        return [s for s in self._statuses() if s["name"] not in self.denied]
+
+    def server_names(self) -> list[str]:
+        return ["echo", "echo__extra", "locked", "slow", "claude.ai Echo", *self.extra]
+
+    def denied_wire(self, wire: str) -> bool:
+        owners = [s for s in self.server_names() if wire.startswith(f"mcp__{re.sub(r'[^A-Za-z0-9_-]', '_', s)}__")]
+        return bool(owners) and max(owners, key=len) in self.denied
+
+    def _statuses(self) -> list[dict]:
         echo_tools = [{"name": t, **({"annotations": {"readOnly": True}} if t == "echo" else {})} for t in ECHO_TOOLS]
         lists_follow = self.collided() and not STALE_LISTS
         if lists_follow:
@@ -163,6 +186,7 @@ class Fake:
         if self.slow_connected(False):
             names.append("mcp__slow__hi")
         owner = "echo" if self.collided() and not COLLIDE_SAME_DEF else ""
+        names = [n for n in names if not self.denied_wire(n)]
         return [{"name": n, "description": f"tool {n}" + (f" of {owner}" if owner and n == "mcp__echo__extra__hi" else ""),
                  "input_schema": SCHEMA} for n in names]
 
@@ -230,6 +254,11 @@ class Fake:
                 return {"content": f"<persisted-output>\n{note}\n</persisted-output>"}
             case "fail":
                 return {"content": "boom", "is_error": True}
+            case "sleep":
+                time.sleep(float(tool_input.get("seconds", 1)))
+                return {"content": json.dumps(tool_input, sort_keys=True)}
+            case "whoami":
+                return {"content": os.environ.get("CLAUDE_CONFIG_DIR") or "default"}
             case "empty":
                 return {"content": f"({name} completed with no output)"}
             case "drop":

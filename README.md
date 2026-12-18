@@ -6,8 +6,8 @@ Claude Code, with no model call and no tokens.
 It uses the connections Claude Code already has: plugins, `claude mcp add` servers and claude.ai connectors with
 their logins. It never reads Claude Code credentials; it only drives the `claude` CLI.
 
-> v1.0 is in progress. This slice ships the engine (`Worker`), config, registry and `--verify`. The daemon,
-> `Client`, CLI, MCP proxy and `watch` follow.
+> v1.0 is in progress. Shipped: the engine (`Worker`), config, registry, `--verify`, the shared daemon and
+> `Client`. The CLI, MCP proxy and `watch` follow.
 
 ## Install
 
@@ -18,6 +18,53 @@ uv tool install git+https://github.com/Yarden-zamir/claude-mcp-call
 Requires Python 3.15+ and [Claude Code](https://code.claude.com) on `PATH`, logged in. Zero Python dependencies.
 
 ## Use
+
+```python
+from claude_mcp_call import Client
+
+with Client() as c:                                   # talks to the shared daemon; starts it on first use
+    chat = c["chat"]                                  # alias, slug (`plugin:chat:chat` -> `chat`) or exact name
+    print(chat.read_profile())                        # Answer: a str, with images on .images
+    me, rooms = c.call_many([c["docs"].call("get_me"), chat.call("search_channels", query="general")])
+    print(chat.schema("read_channel").input_schema)   # full JSON schema
+    print(chat.resources(), chat.read_resource("file:///..."))
+    for s in c.servers():
+        print(s.slug, s.profile.name, s.status, s.diagnostic)
+```
+
+- Servers route by name across every Claude Code profile: the default profile answers when the server is
+  connected there; otherwise the other profiles start and the one where it is connected answers. Pass
+  `Client(profile="work")` (a name or a `CLAUDE_CONFIG_DIR` path) to pin one. Ambiguity and `needs-auth` raise
+  with the exact fix.
+- `call_many` / `call_each` run their calls in parallel in one turn. Separate calls (other threads, processes or
+  clients) never wait for each other's turn: a slow call never delays a fast one.
+- `coalesce_ttl=3` (per client, or per call: `srv.run(tool, coalesce_ttl=3, **input)`) lets identical calls share
+  one upstream call while it runs and reuse its answer for 3 s. Use it for reads only.
+- `Client(daemon=False)` runs its own workers in this process instead, closed with the client.
+- Module-level `call`, `call_many` and `call_each` use a shared daemon client.
+- A tool name that clashes with a `Server` method (`call`, `run`, `schema`, `tools`, `resources`,
+  `read_resource`) is reachable as `srv["schema"](...)`.
+
+### The daemon
+
+The first `Client` starts a detached daemon on a Unix socket at `$XDG_CACHE_HOME/claude-mcp-call/daemon.sock`
+(`~/.cache/...` by default; folder `0700`, socket and pid file `0600`), speaking newline-delimited JSON-RPC 2.0.
+A socket left by a crashed daemon is replaced; a client whose daemon crashed reconnects to a new one (a call that
+was in flight raises `DaemonError`, because it may have run).
+
+- Workers are pooled per profile and mode (`chrome`, `cwd`, `builtin_tools`, `deny`, `mcp_config`). Each pool
+  keeps one warm worker. When every worker of a pool stayed busy for 0.5 s, it starts another, up to 3. Extra
+  workers exit after 90 s idle, the last one after 5 min; the daemon exits after 10 min with no worker and no
+  connection. A pool's worker timeouts come from the client that created it.
+- Servers a worker reports `failed` or `needs-auth` are denied for 15 min in workers started later, so they boot
+  without waiting on dead endpoints; calls to them keep failing with the login or inspect command.
+- After `claude mcp login` or adding a server, run `refresh` (`Client.refresh()`, or
+  `python -m claude_mcp_call.daemon refresh`): it clears the caches and restarts the workers.
+- `python -m claude_mcp_call.daemon status|stop|refresh` inspects or controls it. It runs with the environment
+  of the process that started it, minus nested Claude Code session variables and `CLAUDE_CONFIG_DIR`.
+- Only your user can reach the socket. Any client on it can start workers with any `claude` command, as you.
+
+### Low level: `Worker`
 
 ```python
 from claude_mcp_call import Call, Worker
