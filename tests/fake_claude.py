@@ -22,10 +22,12 @@ import base64
 import contextlib
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.request
 import uuid
 from pathlib import Path
@@ -41,14 +43,24 @@ SKIP_INIT = os.environ.get("FAKE_SKIP_INIT") == "1"
 STALE = os.environ.get("FAKE_STALE") == "1"
 CLEAR_FAIL_FROM = int(os.environ.get("FAKE_CLEAR_FAIL_FROM", "0"))
 ECHO_FAILED_TURNS = {int(t) for t in os.environ.get("FAKE_ECHO_FAILED_TURNS", "").split(",") if t}
+COLLIDE_FROM = int(os.environ.get("FAKE_COLLIDE_FROM", "0"))  # echo gains extra__hi; echo__extra drops hi
+COLLIDE_SAME_DEF = os.environ.get("FAKE_COLLIDE_SAME_DEF") == "1"  # ...without changing the offered definition
+STALE_LISTS = os.environ.get("FAKE_STALE_LISTS") == "1"  # ...while mcp_status keeps the old tool lists
+CLEAR_RETAIN = os.environ.get("FAKE_CLEAR_RETAIN") == "1"  # /clear keeps the last user/assistant pair
+EXEC_LOG = os.environ.get("FAKE_EXEC_LOG")
+TRAP_HELPER_PIDFILE = os.environ.get("FAKE_TRAP_HELPER_PIDFILE")
 ECHO_TOOLS = ("echo", "image", "lossless", "big", "bigmcp", "outside", "forge", "fail", "empty", "drop", "turnfail")
 TMP = Path(tempfile.gettempdir())
 SCHEMA = {"type": "object", "properties": {"text": {"type": "string"}}}
 
 
+_EMIT = threading.Lock()
+
+
 def emit(event: dict) -> None:
-    sys.stdout.write(json.dumps(event) + "\n")
-    sys.stdout.flush()
+    with _EMIT:
+        sys.stdout.write(json.dumps(event) + "\n")
+        sys.stdout.flush()
 
 
 def post(body: dict) -> bytes:
@@ -124,12 +136,19 @@ class Fake:
     def slow_connected(self, for_status: bool) -> bool:
         return self.turn >= PENDING_TURNS if for_status and STATUS_AHEAD else self.turn > PENDING_TURNS
 
+    def collided(self) -> bool:
+        return bool(COLLIDE_FROM) and self.turn >= COLLIDE_FROM
+
     def statuses(self) -> list[dict]:
         echo_tools = [{"name": t, **({"annotations": {"readOnly": True}} if t == "echo" else {})} for t in ECHO_TOOLS]
+        lists_follow = self.collided() and not STALE_LISTS
+        if lists_follow:
+            echo_tools.append({"name": "extra__hi"})
         return [
             {"name": "echo", "status": "failed" if self.turn in ECHO_FAILED_TURNS else "connected", "source": "user",
              "transport": "stdio", "tools": echo_tools},
-            {"name": "echo__extra", "status": "connected", "source": "user", "tools": [{"name": "hi"}]},
+            {"name": "echo__extra", "status": "connected", "source": "user",
+             "tools": [] if lists_follow else [{"name": "hi"}]},
             {"name": "locked", "status": "needs-auth", "source": "user"},
             {"name": "slow", "status": "connected" if self.slow_connected(True) else "pending", "source": "plugin"},
             {"name": "claude.ai Echo", "status": "connected", "source": "claudeai"},
@@ -143,7 +162,9 @@ class Fake:
         names += [f"mcp__{re.sub(r'[^A-Za-z0-9_-]', '_', name)}__hi" for name in self.extra]
         if self.slow_connected(False):
             names.append("mcp__slow__hi")
-        return [{"name": n, "description": f"tool {n}", "input_schema": SCHEMA} for n in names]
+        owner = "echo" if self.collided() and not COLLIDE_SAME_DEF else ""
+        return [{"name": n, "description": f"tool {n}" + (f" of {owner}" if owner and n == "mcp__echo__extra__hi" else ""),
+                 "input_schema": SCHEMA} for n in names]
 
     def init(self) -> None:
         if self.bad() and SKIP_INIT:
@@ -178,8 +199,11 @@ class Fake:
             return {"content": json.dumps([{"uri": "file:///a", "server": tool_input.get("server", "echo")}])}
         if name == "ReadMcpResourceTool":
             return {"content": json.dumps({"contents": [{"uri": tool_input["uri"], "text": "resource body"}]})}
+        if EXEC_LOG:
+            with open(EXEC_LOG, "a") as log:
+                log.write(f"{self.turn} {name}\n")
         if name == "mcp__echo__extra__hi":
-            return {"content": "echo__extra:hi"}
+            return {"content": "echo:extra__hi" if self.collided() else "echo__extra:hi"}
         short = name.rsplit("__", 1)[-1]
         lossy = base64.b64encode(b"LOSSY").decode()
         match short:
@@ -262,7 +286,7 @@ class Fake:
         content = message["message"]["content"]
         text = content if isinstance(content, str) else "".join(b.get("text", "") for b in content)
         if text.strip() == "/clear":
-            self.history = []
+            self.history = self.history[-2:] if CLEAR_RETAIN else []
             self.session = str(uuid.uuid4())
             self.conversation = str(uuid.uuid4())
             emit({"type": "conversation_reset", "trigger": "clear", "session_id": self.session})
@@ -280,6 +304,9 @@ def main() -> None:
     argv = sys.argv[1:]
     if "--input-format" not in argv:
         # One-shot prompt mode (the trap check): send one model request and stop.
+        if TRAP_HELPER_PIDFILE:
+            helper = subprocess.Popen(["sleep", "60"], stdin=subprocess.DEVNULL)
+            Path(TRAP_HELPER_PIDFILE).write_text(str(helper.pid))
         with contextlib.suppress(OSError):
             post({"model": "haiku", "messages": [{"role": "user", "content": argv[argv.index("-p") + 1]}]})
         return
@@ -289,9 +316,22 @@ def main() -> None:
         # A helper that inherits stdout and stderr, like an MCP server child that outlives a crash.
         helper = subprocess.Popen(["sleep", "60"], stdin=subprocess.DEVNULL)
         Path(pidfile).write_text(str(helper.pid))
-    for line in sys.stdin:
-        if line.strip():
-            fake.handle(json.loads(line))
+    # Like Claude Code, answer control requests while a turn (and its model request) is in flight.
+    turns: queue.Queue[dict | None] = queue.Queue()
+
+    def read() -> None:
+        for line in sys.stdin:
+            if line.strip():
+                message = json.loads(line)
+                if message.get("type") == "control_request":
+                    fake.handle(message)
+                else:
+                    turns.put(message)
+        turns.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    while (message := turns.get()) is not None:
+        fake.handle(message)
 
 
 if __name__ == "__main__":

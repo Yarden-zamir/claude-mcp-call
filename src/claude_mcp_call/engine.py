@@ -154,7 +154,8 @@ class ServerInfo:
     scope: str = ""
     error: str = ""
     read_only_tools: frozenset[str] = frozenset()
-    tool_names: frozenset[str] = frozenset()  # from `mcp_status`; empty when unknown
+    tool_names: frozenset[str] = frozenset()  # from `mcp_status`
+    tools_known: bool = False  # True when the report listed tools (possibly none); False when it omitted them
 
 
 class ModelWasCalled(RuntimeError):
@@ -173,6 +174,10 @@ class ToolFailed(RuntimeError):
         self.reason = reason
         where = f"{call.server}/{call.tool}" if call.server else call.tool
         super().__init__(f"{where} {json.dumps(dict(call.input), default=str)[:300]}: {reason[:500]}")
+
+
+class OfferChanged(ToolFailed):
+    """A call refused at dispatch time because the tool offer or its owner changed after planning. Nothing ran."""
 
 
 class WorkerState(enum.StrEnum):
@@ -466,9 +471,19 @@ def spill_path(text: str) -> str | None:
     return match.group(1) if match else None
 
 
+def spill_encodes_blocks(text: str) -> bool:
+    """True when an MCP spill notice says the saved file holds JSON (an encoded content-block array). Plain-text
+    spills and `<persisted-output>` files hold the raw output, which is never reinterpreted."""
+    if not _MCP_SPILL.match(text):
+        return False
+    fmt = next((line.removeprefix("Format:").strip() for line in text.splitlines() if line.startswith("Format:")), "")
+    return "json" in fmt.lower()
+
+
 def unwrap_persisted(text: str, allowed: PathCheck) -> list[JSON] | None:
     """Claude Code spills a large tool output to a file and sends a notice instead. Read the file now, while it
-    exists, only when `allowed` proves this worker's session wrote it. None keeps the original notice."""
+    exists, only when `allowed` proves this worker's session wrote it. None keeps the original notice. The file's
+    text comes back unchanged, except that a notice declaring a JSON format may hold encoded content blocks."""
     raw_path = spill_path(text)
     if raw_path is None:
         return None
@@ -479,12 +494,13 @@ def unwrap_persisted(text: str, allowed: PathCheck) -> list[JSON] | None:
         raw = saved.read_text()
     except OSError, UnicodeDecodeError:
         return None
-    try:
-        parsed = json.loads(raw)
-    except ValueError:
-        parsed = None
-    if _is_content_blocks(parsed):
-        return list(parsed) if isinstance(parsed, list) else None
+    if spill_encodes_blocks(text):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, list) and _is_content_blocks(parsed):
+            return list(parsed)
     return [{"type": "text", "text": raw}]
 
 
@@ -564,12 +580,24 @@ def answer_bytes(answer: Answer | ToolFailed) -> int:
 # --- The fake model: one conversation state machine --------------------------------------------------
 
 
+def offer_key(tool: object) -> str:
+    """A canonical text of one offered tool definition, to notice when the offer behind a wire name changes."""
+    return json.dumps(tool, sort_keys=True, default=str)
+
+
 @dataclass
 class _Planned:
     call_id: str
     call: Call
     payload: str
     wire: str = ""
+    offer: str = ""  # offer_key of the tool definition at planning
+    names: frozenset[str] = frozenset()  # every wire name on offer at planning
+    servers: frozenset[str] = frozenset()  # every MCP server name at planning
+    inits: int = 0  # system:init events seen at planning
+
+
+type Confirm = Callable[[Sequence[_Planned], frozenset[str], Mapping[str, JSON]], dict[str, str]]
 
 
 @dataclass
@@ -585,7 +613,7 @@ class Conversation:
     allowed: PathCheck = deny_all
     webfetch_echo: bool = False
     builtins: frozenset[str] = frozenset(RESOURCE_TOOLS)
-    lock: threading.Lock = field(default_factory=threading.Lock)
+    lock: threading.RLock = field(default_factory=threading.RLock)  # reentrant: `confirm` may read status
     plans: dict[str, list[_Planned]] = field(default_factory=dict)
     pending: dict[str, tuple[Call, str]] = field(default_factory=dict)
     results: dict[str, Answer | ToolFailed] = field(default_factory=dict)
@@ -597,7 +625,16 @@ class Conversation:
     side_requests: int = 0
     webfetch_echoes: int = 0
     marked: deque[str] = field(default_factory=lambda: deque(maxlen=MESSAGE_COUNT_HISTORY))
+    request_markers: deque[tuple[str, frozenset[str]]] = field(default_factory=lambda: deque(maxlen=MESSAGE_COUNT_HISTORY))
+    first_count: int | None = None  # messages[] length of the very first main request: the pristine baseline
+    tools_version: int = 0  # bumps whenever the offered tools change
+    confirm: Confirm | None = None
     _counter: int = 0
+
+    def markers_for(self, marker: str) -> frozenset[str] | None:
+        """Every turn marker present in the first request of the turn tagged `marker` (its own and any history)."""
+        with self.lock:
+            return next((found for current, found in self.request_markers if current == marker), None)
 
     def saw(self, marker: str) -> bool:
         """True when a main request's latest user message carried `marker`: evidence of this very turn."""
@@ -623,6 +660,10 @@ class Conversation:
                 self.pending.pop(call_id, None)
             self.plans = {t: p for t, p in self.plans.items() if not any(x.call_id in out for x in p)}
             return out
+
+    def snapshot_version(self) -> int:
+        with self.lock:
+            return self.tools_version
 
     def snapshot(self) -> tuple[int, frozenset[str], dict[str, JSON]]:
         with self.lock:
@@ -673,11 +714,16 @@ class Conversation:
     def _main(self, body: JSON, msg_id: str, stream: bool) -> bytes:
         tools = body.get("tools")
         if isinstance(tools, list):
-            self.raw_tools = {str(t["name"]): t for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)}
-            self.tool_names = frozenset(self.raw_tools)
+            offered = {str(t["name"]): t for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)}
+            if offered != self.raw_tools:
+                self.tools_version += 1
+            self.raw_tools = offered
+            self.tool_names = frozenset(offered)
         raw_messages = body.get("messages")
         messages = [m for m in raw_messages if isinstance(m, dict)] if isinstance(raw_messages, list) else []
         self.message_counts.append(len(messages))
+        if self.first_count is None:
+            self.first_count = len(messages)
         # Parse tool_results here, while Claude Code is alive and any spilled or image files exist on disk.
         for message in messages:
             content = message.get("content")
@@ -694,6 +740,9 @@ class Conversation:
             marker = _MARKER.search("\n".join(message_texts(current)))
             if marker and marker.group(0) not in self.marked:
                 self.marked.append(marker.group(0))
+                found = frozenset(m.group(0) for msg in messages if msg.get("role") == "user"
+                                  for t in message_texts(msg) for m in _MARKER.finditer(t))
+                self.request_markers.append((marker.group(0), found))
         last_user = next((m for m in reversed(messages) if m.get("role") == "user"), None)
         content = None if last_user is None else last_user.get("content")
         has_results = isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
@@ -702,8 +751,14 @@ class Conversation:
             token = next((t for t in self.plans if t in text), None)
             if token is not None:
                 wire_calls: list[tuple[str, str, str]] = []
-                for planned in self.plans.pop(token):
-                    # The worker checked owner and identity; here the exact wire name must still be on offer.
+                plan = self.plans.pop(token)
+                # The worker confirms, against this very request, that each planned tool is still offered by the same
+                # server it was planned for. A refused call never reaches Claude Code.
+                refusals = self.confirm(plan, self.tool_names, self.raw_tools) if self.confirm else {}
+                for planned in plan:
+                    if planned.call_id in refusals:
+                        self.results[planned.call_id] = OfferChanged(planned.call, refusals[planned.call_id])
+                        continue
                     wire = planned.wire or resolve_wire_name(planned.call, self.tool_names, self.builtins)
                     if wire is None or wire not in self.tool_names:
                         self.unresolved[planned.call_id] = planned.call
@@ -874,9 +929,19 @@ def project_slug(cwd: Path) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", str(cwd.resolve()))
 
 
-def _signal_group(pgid: int, sig: int) -> None:
+def signal_group(pgid: int, sig: int) -> None:
     with suppress(ProcessLookupError, PermissionError):
         os.killpg(pgid, sig)
+
+
+def end_process_group(proc: subprocess.Popen[str] | subprocess.Popen[bytes], grace: float = 2.0) -> None:
+    """End a child started with `start_new_session=True` and everything left in its process group: SIGTERM, a
+    short grace period, then SIGKILL. Safe on success, timeout and early exit alike."""
+    signal_group(proc.pid, signal.SIGTERM)
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=grace)
+    signal_group(proc.pid, signal.SIGKILL)
+    proc.wait()
 
 
 # --- Worker -----------------------------------------------------------------------------------------
@@ -898,20 +963,25 @@ def _server_info(raw: Mapping[str, object]) -> ServerInfo:
         name=str(raw.get("name", "")), status=str(raw.get("status", "")), source=str(raw.get("source") or ""),
         transport=str(raw.get("transport") or ""), scope=str(raw.get("scope") or ""),
         error=error if isinstance(error, str) else "", read_only_tools=frozenset(read_only), tool_names=frozenset(names),
+        tools_known=isinstance(tools, list),
     )
 
 
 def merge_observation(previous: Mapping[str, ServerInfo], observed: Iterable[ServerInfo]) -> dict[str, ServerInfo]:
-    """The newest complete observation (a `system:init` or an `mcp_status`) decides membership and status; richer
-    metadata that this observation lacks (transport, scope, tool names, readOnly) carries over from the last one."""
+    """The newest complete observation (a `system:init` or an `mcp_status`) decides membership and status. Metadata
+    this observation omits (transport, scope, tool list with readOnly) carries over from the last one; a tool list it
+    does report, even an empty one, replaces the old list and its readOnly flags."""
     merged: dict[str, ServerInfo] = {}
     for new in observed:
         old = previous.get(new.name)
-        merged[new.name] = new if old is None else replace(
+        if old is None:
+            merged[new.name] = new
+            continue
+        tools = new if new.tools_known else old
+        merged[new.name] = replace(
             new, source=new.source or old.source, transport=new.transport or old.transport,
-            scope=new.scope or old.scope, read_only_tools=new.read_only_tools or old.read_only_tools,
-            tool_names=new.tool_names or old.tool_names,
-            error=new.error or (old.error if old.status == new.status else ""),
+            scope=new.scope or old.scope, read_only_tools=tools.read_only_tools, tool_names=tools.tool_names,
+            tools_known=tools.tools_known, error=new.error or (old.error if old.status == new.status else ""),
         )
     return merged
 
@@ -974,7 +1044,17 @@ class Worker:
         self._servers: dict[str, ServerInfo] = {}
         self._connectors_pending = False
         self._readers: list[threading.Thread] = []
-        self._lock = threading.RLock()
+        self._discovery_stale = True  # server set or tool offer changed since the last mcp_status
+        self._status_tools_version = -1
+        self._cleared_since_turn = False
+        self.last_marker = ""
+        # Wire names under overlapping server prefixes: the offer last seen with the candidates' tool lists, and the
+        # wire names whose offer changed while those lists did not (their owner cannot be confirmed).
+        self._offers: dict[str, tuple[str, tuple[object, ...]]] = {}
+        self._unconfirmed: set[str] = set()
+        self._lock = threading.RLock()  # one turn at a time
+        self._ctl_lock = threading.Lock()  # control request ids; usable while a turn is in flight
+        self._write_lock = threading.Lock()  # one writer on Claude Code's stdin
         self._cv = threading.Condition()
         self._inbox: deque[JSON] = deque()
         self._controls: dict[str, JSON] = {}
@@ -991,6 +1071,7 @@ class Worker:
         self.conversation = Conversation(self.sentinel, allowed=self._is_own_artifact,
                                          webfetch_echo="WebFetch" in self.builtin_tools,
                                          builtins=frozenset((*RESOURCE_TOOLS, *self.builtin_tools)))
+        self.conversation.confirm = self._confirm
 
     # -- lifecycle --
 
@@ -1062,11 +1143,11 @@ class Worker:
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    _signal_group(proc.pid, signal.SIGTERM)
+                    signal_group(proc.pid, signal.SIGTERM)
                     try:
                         proc.wait(timeout=5)
                     except subprocess.TimeoutExpired:
-                        _signal_group(proc.pid, signal.SIGKILL)
+                        signal_group(proc.pid, signal.SIGKILL)
                         proc.wait()
         finally:
             if proc is not None:
@@ -1095,10 +1176,10 @@ class Worker:
         for sig in (signal.SIGTERM, signal.SIGKILL):
             if not any(r.is_alive() for r in self._readers):
                 break
-            _signal_group(pgid, sig)
+            signal_group(pgid, sig)
             for reader in self._readers:
                 reader.join(timeout=2)
-        _signal_group(pgid, signal.SIGKILL)
+        signal_group(pgid, signal.SIGKILL)
 
     def readers_alive(self) -> bool:
         return any(r.is_alive() for r in self._readers)
@@ -1149,7 +1230,10 @@ class Worker:
                 self.inits_seen += 1
                 servers = event.get("mcp_servers")
                 if isinstance(servers, list):
-                    self._servers = merge_observation(self._servers, (_server_info(x) for x in servers if isinstance(x, dict)))
+                    merged = merge_observation(self._servers, (_server_info(x) for x in servers if isinstance(x, dict)))
+                    if set(merged) != set(self._servers):
+                        self._discovery_stale = True
+                    self._servers = merged
                 commands = event.get("slash_commands")
                 if isinstance(commands, list):
                     self.slash_commands = tuple(str(c) for c in commands)
@@ -1192,8 +1276,9 @@ class Worker:
         if proc is None or proc.stdin is None:
             raise WorkerError("worker is not running")
         try:
-            proc.stdin.write(json.dumps(message) + "\n")
-            proc.stdin.flush()
+            with self._write_lock:
+                proc.stdin.write(json.dumps(message) + "\n")
+                proc.stdin.flush()
         except (OSError, ValueError) as exc:
             self.state = WorkerState.BROKEN
             raise WorkerError(f"claude stdin closed: {self._stderr_tail()}") from exc
@@ -1249,6 +1334,13 @@ class Worker:
                 raise WorkerError(f"turn failed: {json.dumps(result, default=str)[:500]}")
             if not self.conversation.saw(marker):
                 raise ModelWasCalled("a turn finished without a local model request for this turn (missing or stale)")
+            if self._cleared_since_turn:
+                carried = (self.conversation.markers_for(marker) or frozenset()) - {marker}
+                if carried:
+                    raise WorkerError(f"/clear did not reset the conversation: the next request still carried {len(carried)} "
+                                      "earlier turn(s)")
+                self._cleared_since_turn = False
+            self.last_marker = marker
         except BaseException:
             self.state = WorkerState.BROKEN
             raise
@@ -1256,7 +1348,7 @@ class Worker:
 
     def control(self, subtype: str, timeout: float = 15.0, **fields: object) -> JSON:
         """Send one stream-json control request (for example `mcp_status`) and return its response."""
-        with self._lock:
+        with self._ctl_lock:
             self._control_counter += 1
             request_id = f"cmcp-ctl-{self._control_counter}"
         self._write({"type": "control_request", "request_id": request_id, "request": {"subtype": subtype, **fields}})
@@ -1273,11 +1365,57 @@ class Worker:
         status = self.control("mcp_status")
         servers = status.get("mcpServers")
         infos = [_server_info(s) for s in servers if isinstance(s, dict)] if isinstance(servers, list) else []
+        version = self.conversation.snapshot_version()
+        _, _, raw = self.conversation.snapshot()
         with self._cv:
             if isinstance(servers, list):
                 self._servers = merge_observation(self._servers, infos)
+                self._discovery_stale = False
+                self._status_tools_version = version
+                self._note_offers(raw, self._servers)
             self._connectors_pending = bool(status.get("connectorsPending"))
             return [self._servers[i.name] for i in infos]
+
+    @staticmethod
+    def _candidates(wire: str, infos: Mapping[str, ServerInfo]) -> list[str]:
+        return sorted(n for n in infos if wire.startswith(wire_prefix(n)))
+
+    @staticmethod
+    def _signature(candidates: Sequence[str], infos: Mapping[str, ServerInfo]) -> tuple[object, ...]:
+        return tuple((n, infos[n].tools_known, tuple(sorted(infos[n].tool_names))) for n in candidates)
+
+    def _note_offers(self, raw: Mapping[str, JSON], infos: Mapping[str, ServerInfo]) -> None:
+        """Remember, for every wire name under overlapping prefixes, the offer that goes with the current tool lists.
+        A changed list makes the new offer the confirmed one again."""
+        for wire, tool in raw.items():
+            candidates = self._candidates(wire, infos)
+            if len(candidates) < 2:
+                continue
+            signature = self._signature(candidates, infos)
+            seen = self._offers.get(wire)
+            if seen is None or seen[1] != signature:
+                self._offers[wire] = (offer_key(tool), signature)
+                self._unconfirmed.discard(wire)
+
+    def _offer_confirmed(self, wire: str, raw: Mapping[str, JSON], infos: Mapping[str, ServerInfo]) -> bool:
+        """False when `wire` sits under overlapping prefixes and its offered definition changed while every candidate
+        server's tool list stayed the same: Claude Code's lists lag the offer, so nobody can say who owns it."""
+        candidates = self._candidates(wire, infos)
+        if len(candidates) < 2:
+            return True
+        with self._cv:
+            seen = self._offers.get(wire)
+            if seen is not None and seen[1] == self._signature(candidates, infos) and seen[0] != offer_key(raw.get(wire)):
+                self._unconfirmed.add(wire)
+            return wire not in self._unconfirmed
+
+    def _refresh_discovery(self) -> None:
+        """Re-read `mcp_status` (tool lists, owners) when the server set or the tool offer changed since the last
+        read, so schemas and ownership never describe an older offer."""
+        with self._cv:
+            stale = self._discovery_stale or self._status_tools_version != self.conversation.snapshot_version()
+        if stale and self._proc is not None and self.state in (WorkerState.READY, WorkerState.BOOTING):
+            self.mcp_status()
 
     def _infos(self) -> dict[str, ServerInfo]:
         with self._cv:
@@ -1328,6 +1466,7 @@ class Worker:
             self.state = WorkerState.BROKEN
             raise
         self.clears += 1
+        self._cleared_since_turn = True
         self.turns_since_clear = 0
         self.bytes_since_clear = 0
         self.last_clear_seconds = time.monotonic() - started
@@ -1371,10 +1510,11 @@ class Worker:
         `mcp__echo__extra__hi`); a server's known tool list (from `mcp_status`) rules it out when it lacks the tool."""
         owners = [n for n in infos if wire.startswith(wire_prefix(n))]
         if len(owners) > 1:
-            narrowed = [n for n in owners
-                        if not infos[n].tool_names or wire.removeprefix(wire_prefix(n)) in
-                        {sanitize_name(t) for t in infos[n].tool_names} | set(infos[n].tool_names)]
-            owners = narrowed or owners
+            # A server whose reported tool list (even an empty one) lacks the tool is not an owner; an unknown list
+            # keeps the server in the running, which makes the wire name ambiguous.
+            owners = [n for n in owners
+                      if not infos[n].tools_known or wire.removeprefix(wire_prefix(n)) in
+                      {sanitize_name(t) for t in infos[n].tool_names} | set(infos[n].tool_names)]
         return owners
 
     def _owner(self, wire: str, infos: Mapping[str, ServerInfo]) -> str | None:
@@ -1384,13 +1524,15 @@ class Worker:
 
     def tool_specs(self, server: str | None = None) -> list[ToolSpec]:
         """Full input schemas of the tools Claude Code offered in the last turn (MCP tools and enabled built-ins)."""
+        with self._lock:
+            self._refresh_discovery()
         _, _, raw_tools = self.conversation.snapshot()
         infos = self._infos()
         specs: list[ToolSpec] = []
         for wire, raw in sorted(raw_tools.items()):
             if wire.startswith("mcp__"):
                 owner = self._owner(wire, infos)
-                if owner is None:
+                if owner is None or not self._offer_confirmed(wire, raw_tools, infos):
                     continue
                 name = wire.removeprefix(wire_prefix(owner))
             elif wire in self.conversation.builtins:
@@ -1401,7 +1543,7 @@ class Worker:
                 continue
             schema = raw.get("input_schema")
             read_only = None
-            if owner and infos[owner].read_only_tools:
+            if owner and infos[owner].tools_known:
                 read_only = name in infos[owner].read_only_tools
             specs.append(ToolSpec(owner, name, wire, str(raw.get("description") or ""),
                                   schema if isinstance(schema, dict) else {}, read_only))
@@ -1424,6 +1566,10 @@ class Worker:
         wire = resolve_wire_name(call, names)
         if info is None or twins or info.status != "connected" or wire is None:
             return unavailable, ""
+        _, _, raw = self.conversation.snapshot()
+        if not self._offer_confirmed(wire, raw, infos):
+            return (f"the owner of {wire!r} cannot be confirmed: its offer changed but Claude Code's tool lists for "
+                    f"{', '.join(map(repr, self._candidates(wire, infos)))} did not; nothing was run"), ""
         owners = self._owners(wire, infos)
         if owners != [call.server]:
             others = ", ".join(repr(n) for n in owners if n != call.server)
@@ -1443,23 +1589,80 @@ class Worker:
             unsettled = {c.server for c in calls if c.server and self._infos().get(c.server, ServerInfo("", "pending")).status == "pending"}
             if unsettled:
                 self._settle(unsettled)
-            infos = self._infos()
-            _, names, _ = self.conversation.snapshot()
             answers: list[Answer | ToolFailed | None] = [None] * len(calls)
-            planned: list[tuple[int, _Planned]] = []
-            for index, (c, payload) in enumerate(zip(calls, payloads, strict=True)):
-                reason, wire = self._resolve(c, infos, names)
-                if reason is not None:
-                    answers[index] = ToolFailed(c, reason)
-                    continue
-                self._call_counter += 1
-                planned.append((index, _Planned(f"toolu_cmcp_{self._call_counter}", c, payload, wire)))
+            planned = self._plan(list(enumerate(zip(calls, payloads, strict=True))), answers)
             if planned:
-                self._dispatch(planned, answers)
+                retry = self._dispatch(planned, answers)
+                if retry:
+                    # The offer changed under the plan: nothing ran. Re-read discovery and plan those calls once more.
+                    self._discovery_stale = True
+                    again = self._plan([(i, (calls[i], payloads[i])) for i in retry], answers)
+                    if again:
+                        self._dispatch(again, answers)
             self._maybe_clear()
             return [a for a in answers if a is not None]
 
-    def _dispatch(self, planned: Sequence[tuple[int, _Planned]], answers: list[Answer | ToolFailed | None]) -> None:
+    def _plan(self, items: Sequence[tuple[int, tuple[Call, str]]],
+              answers: list[Answer | ToolFailed | None]) -> list[tuple[int, _Planned]]:
+        """Resolve each call against fresh discovery and record the offer it was planned against."""
+        self._refresh_discovery()
+        infos = self._infos()
+        _, names, raw = self.conversation.snapshot()
+        with self._cv:
+            inits = self.inits_seen
+        planned: list[tuple[int, _Planned]] = []
+        for index, (c, payload) in items:
+            reason, wire = self._resolve(c, infos, names)
+            if reason is not None:
+                answers[index] = ToolFailed(c, reason)
+                continue
+            self._call_counter += 1
+            planned.append((index, _Planned(f"toolu_cmcp_{self._call_counter}", c, payload, wire, offer_key(raw.get(wire)),
+                                            names, frozenset(infos), inits)))
+        return planned
+
+    def _confirm(self, plan: Sequence[_Planned], names: frozenset[str], raw: Mapping[str, JSON]) -> dict[str, str]:
+        """Called by the fake server with the request that would dispatch `plan`: refuse every call whose offer or
+        owner differs from planning, or cannot be confirmed because this turn's `system:init` has not arrived."""
+        deadline = time.monotonic() + 2.0
+        with self._cv:
+            while any(self.inits_seen <= p.inits for p in plan) and time.monotonic() < deadline:
+                self._cv.wait(0.05)
+            inits = self.inits_seen
+            infos = dict(self._servers)
+        status_failed = ""
+        if any(p.call.server and len([n for n in infos if p.wire.startswith(wire_prefix(n))]) > 1 for p in plan):
+            # Overlapping prefixes: only the tool lists at this moment can say who owns the wire name.
+            try:
+                self.mcp_status()
+                infos = self._infos()
+            except WorkerError as exc:
+                status_failed = str(exc)
+        refusals: dict[str, str] = {}
+        for p in plan:
+            if status_failed:
+                reason = f"the owner of {p.wire!r} could not be confirmed ({status_failed}); nothing was run"
+            elif inits <= p.inits:
+                reason = "no system:init for this turn arrived before dispatch, so the tool's owner cannot be confirmed"
+            elif names != p.names or offer_key(raw.get(p.wire)) != p.offer:
+                reason = f"the tools on offer changed after planning ({p.wire!r}); nothing was run"
+            elif frozenset(infos) != p.servers:
+                reason = "the set of MCP servers changed after planning; nothing was run"
+            elif p.call.server and not self._offer_confirmed(p.wire, raw, infos):
+                reason = (f"the owner of {p.wire!r} cannot be confirmed: its offer changed but the tool lists did not; "
+                          "nothing was run")
+            elif p.call.server and self._owners(p.wire, infos) != [p.call.server]:
+                reason = f"{p.wire!r} can no longer be confirmed as a tool of {p.call.server!r}; nothing was run"
+            else:
+                continue
+            refusals[p.call_id] = reason
+        if refusals:
+            with self._cv:
+                self._discovery_stale = True
+        return refusals
+
+    def _dispatch(self, planned: Sequence[tuple[int, _Planned]], answers: list[Answer | ToolFailed | None]) -> list[int]:
+        """Run one turn for `planned`; fill `answers`. Return the indexes refused because the offer changed."""
         marker = new_marker()
         self.conversation.plan(marker, [p for _, p in planned])
         self.state = WorkerState.IN_FLIGHT
@@ -1475,8 +1678,11 @@ class Worker:
         self.state = WorkerState.READY
         _, names, _ = self.conversation.snapshot()
         infos = self._infos()
+        refused: list[int] = []
         for index, p in planned:
             outcome = outcomes[p.call_id]
+            if isinstance(outcome, OfferChanged):
+                refused.append(index)
             if isinstance(outcome, Call):
                 answers[index] = ToolFailed(p.call, unavailable_reason(p.call, infos, names, self.config_dir, self.builtin_tools))
             elif outcome is not None:
@@ -1486,6 +1692,7 @@ class Worker:
             answer = answers[index]
             if answer is not None:
                 self.bytes_since_clear += answer_bytes(answer)
+        return refused
 
     def call_many(self, calls: Sequence[Call]) -> list[Answer]:
         """Run `calls` in parallel in one turn. Raises the first ToolFailed."""

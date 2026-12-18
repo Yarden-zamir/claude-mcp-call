@@ -214,8 +214,9 @@ def test_persisted_output_unwrap(tmp_path: Path) -> None:
     blocks = unwrap_persisted(wrapped, mine)
     assert blocks == [{"type": "text", "text": "x" * 60_000}]
     assert unwrap_persisted(wrapped, lambda p: False) is None
-    saved.write_text(json.dumps([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]))
-    assert unwrap_persisted(wrapped, mine) == [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    blocks_json = json.dumps([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])
+    saved.write_text(blocks_json)
+    assert unwrap_persisted(wrapped, mine) == [{"type": "text", "text": blocks_json}]  # raw output, never reinterpreted
     saved.write_text(json.dumps([{"id": 1}]))
     assert unwrap_persisted(wrapped, mine) == [{"type": "text", "text": '[{"id": 1}]'}]
     answer = parse_tool_result(Call("s", "t", {}), "mcp__s__t", {"content": wrapped}, mine)
@@ -385,3 +386,46 @@ def test_relative_mcp_config_becomes_absolute(tmp_path: Path, monkeypatch: pytes
     monkeypatch.chdir(tmp_path)
     assert absolute_config_arg("a.json") == str((tmp_path / "a.json").resolve())
     assert absolute_config_arg(' {"mcpServers": {}}') == ' {"mcpServers": {}}'
+
+
+
+def test_mcp_plain_text_spill_round_trips_exactly(tmp_path: Path) -> None:
+    def mine(path: Path) -> bool:
+        return path.is_relative_to(tmp_path.resolve())
+
+    # The tool's own output is JSON that happens to look like one text block (seen live: 200,030 characters).
+    original = json.dumps([{"type": "text", "text": "q" * 200_000}])
+    saved = tmp_path / "mcp-s-t.txt"
+    saved.write_text(original)
+    plain = (f"Error: result ({len(original):,} characters across 1 line) exceeds maximum allowed tokens. "
+             f"Output has been saved to {saved}.\nFormat: Plain text\nSearch within the file.\n")
+    answer = parse_tool_result(Call("s", "t", {}), "mcp__s__t", {"content": plain}, mine)
+    assert answer == original and len(answer) == len(original)
+    encoded = plain.replace("Format: Plain text", "Format: JSON")
+    assert parse_tool_result(Call("s", "t", {}), "mcp__s__t", {"content": encoded}, mine) == "q" * 200_000
+
+
+def test_spill_encodes_blocks_only_for_declared_json() -> None:
+    from claude_mcp_call.engine import spill_encodes_blocks
+
+    notice = "Error: result (1 characters across 1 line) exceeds maximum allowed tokens. Output has been saved to /a.txt.\n"
+    assert not spill_encodes_blocks(notice + "Format: Plain text\n")
+    assert spill_encodes_blocks(notice + "Format: JSON\n")
+    assert not spill_encodes_blocks("<persisted-output>\nFull output saved to: /a.txt\nFormat: JSON\n</persisted-output>")
+
+
+def test_tool_metadata_replaced_only_when_reported() -> None:
+    from claude_mcp_call.engine import _server_info, merge_observation
+
+    first = merge_observation({}, [_server_info({"name": "s", "status": "connected", "transport": "stdio",
+                                                 "tools": [{"name": "a", "annotations": {"readOnly": True}}]})])
+    flipped = merge_observation(first, [_server_info({"name": "s", "status": "connected",
+                                                      "tools": [{"name": "a", "annotations": {"readOnly": False}}]})])
+    assert flipped["s"].read_only_tools == frozenset() and flipped["s"].tool_names == {"a"}
+    assert flipped["s"].transport == "stdio"
+    emptied = merge_observation(first, [_server_info({"name": "s", "status": "connected", "tools": []})])
+    assert emptied["s"].tools_known and emptied["s"].tool_names == frozenset() and emptied["s"].read_only_tools == frozenset()
+    omitted = merge_observation(first, [_server_info({"name": "s", "status": "connected"})])
+    assert omitted["s"].tools_known and omitted["s"].tool_names == {"a"} and omitted["s"].read_only_tools == {"a"}
+    unknown = _server_info({"name": "t", "status": "connected"})
+    assert not unknown.tools_known

@@ -139,3 +139,31 @@ def test_self_alias_keeps_the_bare_slug() -> None:
     reg = Registry(Config(aliases={"one": "one"}))
     reg.add(DEFAULT, [ServerInfo("one", "connected", "user")])
     assert reg.slugs() == {"one": "one"} and reg.resolve("one").name == "one"
+
+
+@pytest.mark.parametrize("aliases", [
+    {"chat": "chat"},
+    {"chat": "plugin:chat:chat"},
+    {"chat": "chat-user"},
+    {"chat-user": "chat"},
+    {"chat-user": "plugin:chat:chat"},
+    {"chat-plugin": "chat", "chat": "claude.ai Chat"},
+    {"chat-claudeai": "chat-user", "chat-user": "chat-claudeai"},
+    {"one": "two"},
+])
+def test_every_advertised_slug_resolves_to_its_owner(aliases: dict[str, str]) -> None:
+    reg = Registry(Config(aliases=aliases))
+    reg.add(DEFAULT, [ServerInfo("plugin:chat:chat", "connected", "plugin"), ServerInfo("chat", "connected", "user"),
+                      ServerInfo("claude.ai Chat", "connected", "claudeai"), ServerInfo("one", "connected", "user"),
+                      ServerInfo("two", "connected", "user")])
+    slugs = reg.slugs()
+    assert len(set(slugs.values())) == len(slugs)
+    for name, slug in slugs.items():
+        assert reg.resolve(slug).name == name, (slug, name)
+
+
+def test_alias_to_an_exact_name_keeps_that_servers_slug() -> None:
+    reg = Registry(Config(aliases={"chat": "chat"}))
+    reg.add(DEFAULT, [ServerInfo("plugin:chat:chat", "connected", "plugin"), ServerInfo("chat", "connected", "user")])
+    assert reg.slugs() == {"plugin:chat:chat": "chat-plugin", "chat": "chat"}
+    assert reg.resolve("chat").name == "chat" and reg.resolve("chat-plugin").name == "plugin:chat:chat"

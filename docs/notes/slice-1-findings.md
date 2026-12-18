@@ -19,6 +19,8 @@ Live observations that shaped `engine.py`. Re-check them after each Claude Code 
   baseline of 2 (user message + trailing `role: "system"` message). No MCP server reconnects.
 - Requests can end with a `role: "system"` message; find the current turn by the last `role: "user"` message.
 - Fake usage of 0 tokens makes `total_cost_usd` exactly 0 on every `result` (1 token gave 6e-07).
+- After a `/clear`, the next request must carry no earlier turn marker, or the worker breaks; `--verify` also compares
+  the message count after `/clear` with the pristine first request of the process.
 - The worker enforces this evidence on every turn: each model turn (warm-up, ping, refresh, call) carries a unique
   `[turn <hex>]` marker that a local request's current user message must repeat, each turn and `/clear` must bring a
   fresh `system:init` with `served_by_anthropic: false`, and every `result` (including `/clear`, which must also
@@ -47,6 +49,18 @@ Live observations that shaped `engine.py`. Re-check them after each Claude Code 
   `mcp__echo__extra__hi`), Claude Code keeps one and drops the tool from the other server's `mcp_status` tool list.
   The worker uses those lists to pick the owner and dispatches only to it; with no lists it rejects the call as
   ambiguous.
+
+- `mcp_status` tool lists are explicit: `tools: []` after a collision means "offers none", while a missing `tools`
+  key means unknown. The worker replaces lists (and readOnly flags) only when a report includes them.
+- MCP plain-text spills hold the tool's raw output, even when that output is JSON that looks like content blocks
+  (seen: a 200,030-character `[{"type": "text", ...}]`); it round-trips unchanged. Only a notice declaring a JSON
+  format would be decoded as blocks.
+- Overlapping prefixes and changing offers: which server keeps a colliding wire name depends on connection order.
+  `mcp_set_servers` reported `added` for a reconfigured server, but over 20 s neither `mcp_status` nor the
+  dispatched server changed in this environment. Because `mcp_status` can lag the offer, the worker confirms every
+  dispatch against the request that carries it (same tools, same definition, same server set, fresh init, and, under
+  overlapping prefixes, a fresh `mcp_status`). It refuses, without running anything, when the offered definition
+  changed but the candidates' tool lists did not. A refused call is planned again once against fresh discovery.
 
 ## Proxies
 

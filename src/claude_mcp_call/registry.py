@@ -146,9 +146,10 @@ class Registry:
                 self._tools.setdefault((profile.name, spec.server), []).append(spec)
 
     def slugs(self) -> dict[str, str]:
-        """Server name -> slug, unique and never equal to an alias key that points elsewhere (aliases resolve first,
-        so such a slug would not round-trip). On a clash the plugin keeps the bare slug; others get `-<source>`,
-        then `-<n>`."""
+        """Server name -> slug, unique, and never an alias key unless that alias resolves to this very server.
+        Aliases resolve first (exact target name, then slug, as in `_name_for`), so an alias key is advertised only
+        for the server whose exact name is the alias target; an alias that targets a slug reserves its key for no
+        server. On a clash the plugin keeps the bare slug; others get `-<source>`, then `-<n>`."""
         best: dict[str, ServerInfo] = {}
         for _, info in self._servers.values():
             if info.name not in best or _rank(info) < _rank(best[info.name]):
@@ -159,8 +160,8 @@ class Registry:
         for info in sorted(best.values(), key=lambda i: (_rank(i), i.name)):
             base = derive_slug(info.name)
 
-            def free(slug: str, name: str = info.name, own: str = base) -> bool:
-                return slug not in taken and (slug not in aliases or aliases[slug] in (name, own))
+            def free(slug: str, name: str = info.name) -> bool:
+                return slug not in taken and (slug not in aliases or aliases[slug] == name)
 
             slug = base
             if not free(slug):

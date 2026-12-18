@@ -299,9 +299,16 @@ def test_ambiguous_owner_without_tool_lists_is_rejected() -> None:
 
     infos = {"echo": ServerInfo("echo", "connected"), "echo__extra": ServerInfo("echo__extra", "connected")}
     assert Worker._owners("mcp__echo__extra__hi", infos) == ["echo", "echo__extra"]
-    listed = {"echo": ServerInfo("echo", "connected", tool_names=frozenset({"a"})),
-              "echo__extra": ServerInfo("echo__extra", "connected", tool_names=frozenset({"hi"}))}
+    listed = {"echo": ServerInfo("echo", "connected", tool_names=frozenset({"a"}), tools_known=True),
+              "echo__extra": ServerInfo("echo__extra", "connected", tool_names=frozenset({"hi"}), tools_known=True)}
     assert Worker._owners("mcp__echo__extra__hi", listed) == ["echo__extra"]
+    # A known-empty list (seen live after a collision) rules a server out; an omitted list does not.
+    emptied = {"echo": ServerInfo("echo", "connected", tool_names=frozenset({"extra__hi"}), tools_known=True),
+               "echo__extra": ServerInfo("echo__extra", "connected", tools_known=True)}
+    assert Worker._owners("mcp__echo__extra__hi", emptied) == ["echo"]
+    unknown = {"echo": ServerInfo("echo", "connected", tool_names=frozenset({"extra__hi"}), tools_known=True),
+               "echo__extra": ServerInfo("echo__extra", "connected")}
+    assert Worker._owners("mcp__echo__extra__hi", unknown) == ["echo", "echo__extra"]
 
 
 def test_mcp_spill_format_is_restored_and_counts_toward_clear(fake_claude: tuple[str, ...], profile: Path) -> None:
@@ -420,3 +427,55 @@ def test_crash_with_a_helper_holding_the_pipes(fake_claude: tuple[str, ...], pro
         time.sleep(0.05)
     else:
         pytest.fail("the helper outlived close()")
+
+
+# --- review round 3 ---
+
+
+@pytest.mark.parametrize("same_def", [False, True])
+def test_owner_swap_after_planning_runs_neither_server(fake_claude: tuple[str, ...], profile: Path, tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch, same_def: bool) -> None:
+    log = tmp_path / "exec.log"
+    monkeypatch.setenv("FAKE_EXEC_LOG", str(log))
+    monkeypatch.setenv("FAKE_COLLIDE_FROM", "3")  # boot is turn 1; the first call is turn 2
+    if same_def:
+        monkeypatch.setenv("FAKE_COLLIDE_SAME_DEF", "1")  # nothing in tools[] changes: only mcp_status can tell
+    with Worker(claude=fake_claude, config_dir=profile, timeout=20) as worker:
+        assert worker.call("echo__extra", "hi") == "echo__extra:hi"
+        before = log.read_text()
+        refused = worker.call_each([Call("echo__extra", "hi", {})])[0]  # planned for echo__extra, offered by echo
+        assert isinstance(refused, ToolFailed)
+        assert "belongs to 'echo'" in refused.reason or "nothing was run" in refused.reason
+        assert log.read_text() == before  # neither server executed
+        assert worker.state is WorkerState.READY
+        assert worker.schema("echo__extra", "hi") is None  # discovery was invalidated and re-read
+        spec = worker.schema("echo", "extra__hi")
+        assert spec is not None and spec.wire_name == "mcp__echo__extra__hi"
+        assert worker.call("echo", "extra__hi") == "echo:extra__hi"
+
+
+def test_clear_that_keeps_history_breaks_the_worker(fake_claude: tuple[str, ...], profile: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_CLEAR_RETAIN", "1")
+    with Worker(claude=fake_claude, config_dir=profile, timeout=20) as worker:
+        with pytest.raises(WorkerError, match="/clear did not reset the conversation"):
+            worker.ping()  # boot ended with a /clear that kept the warm-up pair
+        assert worker.state is WorkerState.BROKEN
+
+
+def test_offer_change_with_stale_tool_lists_fails_closed(fake_claude: tuple[str, ...], profile: Path, tmp_path: Path,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    log = tmp_path / "exec.log"
+    monkeypatch.setenv("FAKE_EXEC_LOG", str(log))
+    monkeypatch.setenv("FAKE_COLLIDE_FROM", "3")
+    monkeypatch.setenv("FAKE_STALE_LISTS", "1")  # Claude Code now runs echo/extra__hi, but mcp_status never says so
+    with Worker(claude=fake_claude, config_dir=profile, timeout=20) as worker:
+        assert worker.call("echo__extra", "hi") == "echo__extra:hi"
+        before = log.read_text()
+        for _ in range(2):  # the automatic retry and a later call both refuse
+            refused = worker.call_each([Call("echo__extra", "hi", {})])[0]
+            assert isinstance(refused, ToolFailed) and "cannot be confirmed" in refused.reason
+        assert log.read_text() == before
+        assert worker.schema("echo__extra", "hi") is None and worker.schema("echo", "extra__hi") is None
+        assert worker.call("echo", "echo", {"ok": 1}) == '{"ok": 1}'  # unrelated tools keep working
+        assert worker.state is WorkerState.READY

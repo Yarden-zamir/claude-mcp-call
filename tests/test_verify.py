@@ -11,7 +11,8 @@ def test_verify_offline_with_fake_claude(fake_claude: tuple[str, ...]) -> None:
     report = verify(Call("echo", "echo", {"x": 1}), claude=fake_claude, say=lines.append, connect_timeout=5)
     assert [line.split()[0] for line in report.checks] == ["1.", "2.", "3.", "4.", "ok:"]
     assert "served_by_anthropic=false, 0 trap requests" in report.checks[1]
-    assert "messages[] 2 -> " in report.checks[2] and "-> 2 in" in report.checks[2]
+    assert "messages[] 2 (first request) -> " in report.checks[2] and "-> 2 in" in report.checks[2]
+    assert "no earlier turn left" in report.checks[2]
     assert "still connected after /clear" in report.checks[2] and "reconnect" not in report.checks[2]
     assert "results all reported total_cost_usd=0" in report.checks[4]
     assert report.timings["probe_seconds"] >= 0
@@ -75,3 +76,36 @@ def test_verify_resolves_a_relative_profile(fake_claude: tuple[str, ...], tmp_pa
     (Path(tmp_path) / "rel").mkdir()
     report = verify(Call("echo", "big", {}), config_dir="rel", claude=fake_claude, say=lambda _: None, connect_timeout=2)
     assert "60000 chars" in report.checks[3]
+
+
+def test_verify_rejects_a_clear_that_keeps_the_last_pair(fake_claude: tuple[str, ...], monkeypatch: pytest.MonkeyPatch) -> None:
+    from claude_mcp_call import WorkerError
+
+    monkeypatch.setenv("FAKE_CLEAR_RETAIN", "1")
+    with pytest.raises((VerifyFailed, WorkerError), match="did not reset"):
+        verify(claude=fake_claude, say=lambda _: None, connect_timeout=2)
+
+
+def test_trap_check_ends_helpers_of_the_prompt(fake_claude: tuple[str, ...], tmp_path: os.PathLike[str],
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+    from pathlib import Path
+
+    from claude_mcp_call.verify import VerifyReport, _check_trap, _Trap
+
+    pidfile = Path(tmp_path) / "trap-helper.pid"
+    monkeypatch.setenv("FAKE_TRAP_HELPER_PIDFILE", str(pidfile))
+    trap = _Trap()
+    try:
+        _check_trap(trap, None, fake_claude, lambda _: None, VerifyReport())
+    finally:
+        trap.close()
+    helper = int(pidfile.read_text())
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(helper, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    pytest.fail("the trap prompt's helper outlived the check")

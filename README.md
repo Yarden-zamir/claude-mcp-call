@@ -40,8 +40,15 @@ with Worker() as w:                                   # one warm `claude -p` pro
 - `Worker(builtin_tools=["WebFetch"])` enables built-ins; WebFetch returns the page markdown at $0.
 - `call_each` returns `ToolFailed` in place of failed calls; its `reason` says how to fix it (for example the
   exact `claude mcp login` command).
-- Images come back on `Answer.images` (lossless when Claude Code saved the original). Outputs that Claude Code
-  spills to `<persisted-output>` are read back in full.
+- Images come back on `Answer.images`. Outputs that Claude Code spills to a file (`<persisted-output>` for
+  built-ins, `Error: result (...) exceeds maximum allowed tokens. Output has been saved to ...` for MCP tools) are
+  read back in full and unchanged, and lossless originals replace inline images, but only when the worker can prove
+  the file is its own: a worker without `cwd` runs in a private folder, so its spill folder is unique.
+  **With `cwd`** (a project folder other Claude Code sessions share) the worker cannot tell whose file it is, so
+  you get the original notice (with the file path) and the inline image instead.
+- When two servers' names overlap (`echo` and `echo__extra`), a call runs only on the server that Claude Code's
+  tool lists say owns the tool name. If ownership is unclear, or the offer changes while the lists do not, the call
+  fails and nothing runs.
 - History stays small: after 20 turns (any kind) or 50 KB of encoded payload the worker sends `/clear` (about
   0.01 s, MCP servers stay connected).
 - Every turn must reach the local fake model, report `served_by_anthropic: false` and cost exactly $0. Otherwise

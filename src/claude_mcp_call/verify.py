@@ -31,6 +31,7 @@ from .engine import (
     Worker,
     WorkerError,
     child_env,
+    end_process_group,
     loopback_no_proxy,
     settings_env,
 )
@@ -78,17 +79,17 @@ def _check_trap(trap: _Trap, config_dir: Path | None, claude: Sequence[str], say
                 report: VerifyReport) -> None:
     settings = json.dumps({"env": settings_env(trap.url, loopback_no_proxy()), "disableAllHooks": True})
     started = time.monotonic()
+    # Its own session, so everything it starts (MCP servers, helpers) is one group that ends with it.
     prompt = subprocess.Popen([*claude, "-p", "say hi", "--model", "haiku", "--tools", "", "--no-session-persistence",
                                "--setting-sources", "user", "--settings", settings],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              env=child_env(trap.url, config_dir))
+                              env=child_env(trap.url, config_dir), start_new_session=True)
     try:
         deadline = time.monotonic() + 60
         while not trap.model_hits() and prompt.poll() is None and time.monotonic() < deadline:
             time.sleep(0.1)
     finally:
-        prompt.kill()
-        prompt.wait()
+        end_process_group(prompt)
     if not trap.model_hits():
         raise VerifyFailed(f"a normal prompt sent no model request to the trap; Claude Code ignores ANTHROPIC_BASE_URL "
                            f"(managed settings?). Requests: {trap.hits}")
@@ -141,27 +142,35 @@ def verify(probe: Call | None = None, *, config_dir: str | os.PathLike[str] | No
                f"requests, boot {report.timings['boot_seconds']:.2f}s, {len(connected)} connected server(s), "
                f"{len(worker.tool_specs())} tool schema(s)")
 
+            # The baseline is the very first request of this process, before any /clear could have misbehaved.
+            pristine = worker.conversation.first_count
+            if pristine is None:
+                raise VerifyFailed("the worker's fake model server recorded no first request")
             worker.clear()
             worker.ping()
-            baseline = worker.conversation.message_counts[-1]
+            first = worker.conversation.message_counts[-1]
             for _ in range(3):
                 worker.ping()
             grown = worker.conversation.message_counts[-1]
-            if grown <= baseline:
-                raise VerifyFailed(f"messages[] did not grow across turns ({baseline} -> {grown})")
+            if grown <= first:
+                raise VerifyFailed(f"messages[] did not grow across turns ({first} -> {grown})")
             resets = worker.resets
             clear_seconds = worker.clear()
-            worker.ping()
+            worker.ping()  # the worker itself breaks if this request still carries an earlier turn
             after = worker.conversation.message_counts[-1]
+            carried = (worker.conversation.markers_for(worker.last_marker) or frozenset()) - {worker.last_marker}
             still = sorted(s.name for s in worker.mcp_status() if s.status == "connected")
-            if after != baseline:
-                raise VerifyFailed(f"/clear did not reset messages[]: baseline {baseline}, before {grown}, after {after}")
+            if first != pristine or after != pristine or carried:
+                raise VerifyFailed(f"/clear did not reset messages[] to the first request's {pristine}: "
+                                   f"{first} after the first clear, {grown} before, {after} after, "
+                                   f"{len(carried)} earlier turn(s) carried")
             if worker.resets != resets + 1:
                 raise VerifyFailed("/clear produced no conversation_reset event")
             if set(connected) - set(still):
                 raise VerifyFailed(f"servers disconnected after /clear: {sorted(set(connected) - set(still))}")
             report.timings["clear_seconds"] = clear_seconds
-            ok(f"3. ok /clear: messages[] {baseline} -> {grown} -> {after} in {clear_seconds:.3f}s; "
+            ok(f"3. ok /clear: messages[] {pristine} (first request) -> {grown} -> {after} in {clear_seconds:.3f}s, "
+               "no earlier turn left in the request; "
                f"all {len(still)} connected server(s) still connected after /clear")
 
             if probe is not None:
