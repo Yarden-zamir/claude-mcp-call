@@ -4,6 +4,7 @@ import shutil
 import signal
 import socket
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -12,9 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from claude_mcp_call import Answer, Call, Client, DaemonError, ModelWasCalled, PoolSettings, ToolFailed, stop_daemon
+from claude_mcp_call import Answer, Call, Client, DaemonError, ModelWasCalled, PoolSettings, ToolFailed, daemon, stop_daemon
 from claude_mcp_call.config import Profile
-from claude_mcp_call.daemon import Coalescer, NegativeCache, Options, _pid_alive, daemon_env
+from claude_mcp_call.daemon import Coalescer, Hub, Mode, NegativeCache, Options, Pool, _pid_alive, daemon_env
 from claude_mcp_call.engine import ServerInfo
 
 
@@ -89,19 +90,20 @@ def test_coalescer_shares_errors_with_joiners() -> None:
     assert c.claim("k", 1.0).lead
 
 
-def test_negative_cache_ttl_keeps_diagnostic(tmp_path: Path) -> None:
+def test_negative_cache_is_per_pool_and_keeps_diagnostic(tmp_path: Path) -> None:
     neg = NegativeCache(0.2)
-    profile = Profile("p", tmp_path, "config")
-    neg.note(profile, None, [ServerInfo("dead", "needs-auth"), ServerInfo("ok", "connected"), ServerInfo("bad", "failed")])
-    assert neg.denied(profile, None) == ("bad", "dead")
-    assert neg.denied(profile, "/elsewhere") == ()
+    pool = (str(tmp_path), Mode())
+    other = (str(tmp_path), Mode(claude=("other-claude",)))
+    neg.note(pool, [ServerInfo("dead", "needs-auth"), ServerInfo("ok", "connected"), ServerInfo("bad", "failed")])
+    assert neg.denied(pool) == ("bad", "dead")
+    assert neg.denied(other) == () and neg.known(other) == {}  # another configuration is unaffected
+    assert not neg.expired(pool, "dead")
     time.sleep(0.25)
-    assert neg.denied(profile, None) == ()  # new workers try them again
-    assert set(neg.known(profile, None)) == {"bad", "dead"}  # the last diagnostic stays
-    neg.note(profile, None, [ServerInfo("dead", "connected")])
-    assert set(neg.known(profile, None)) == {"bad"}
-    neg.clear()
-    assert neg.known(profile, None) == {}
+    assert neg.denied(pool) == ()  # new workers try them again
+    assert neg.expired(pool, "dead") and not neg.expired(pool, "ok")
+    assert set(neg.known(pool)) == {"bad", "dead"}  # the last diagnostic stays
+    neg.note(pool, [ServerInfo("dead", "connected")])
+    assert set(neg.known(pool)) == {"bad"}
 
 
 def test_options_normalize_paths_and_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -295,6 +297,9 @@ def test_model_was_called_reaches_the_client(fake_claude: tuple[str, ...], sock:
         with pytest.raises(ModelWasCalled, match="total_cost_usd"):
             c["echo"].echo()
         assert c.status()["workers"] == 0  # the broken worker is gone
+        with pytest.raises(ModelWasCalled):
+            c["echo"].echo()  # the pool refuses work until refresh; no worker starts
+        assert c.status()["pools"][0]["spawned"] == 1  # ty: ignore[not-subscriptable]
 
 
 # --- the hub: negative cache, precedence and profiles (in process) -------------------------------------
@@ -389,3 +394,249 @@ def test_joiners_get_the_leaders_error(fake_claude: tuple[str, ...], home: Path,
         assert not any(t.is_alive() for t in threads), "a joiner hung after its leader failed"
         assert len(results) == 3 and all(isinstance(r, ModelWasCalled) for r in results)
         assert c.status()["coalesce"]["joins"] >= 1  # ty: ignore[not-subscriptable]
+
+
+# --- review round 1 -------------------------------------------------------------------------------------
+
+
+def opts(fake: tuple[str, ...], **kwargs: object) -> Options:
+    return Options.make(claude=fake, timeout=20, connect_timeout=10, **kwargs)  # ty: ignore[invalid-argument-type]
+
+
+def test_profiles_are_keyed_by_folder_and_pins_stay_private(fake_claude: tuple[str, ...], home: Path, tmp_path: Path) -> None:
+    a, b = tmp_path / "a" / ".claude", tmp_path / "b" / ".claude"
+    a.mkdir(parents=True)
+    b.mkdir(parents=True)
+    (b / "fake.json").write_text(json.dumps({"extra": ["external"]}))
+    hub = Hub()
+    try:
+        assert hub.call_each([Call("echo", "whoami", {})], opts(fake_claude, profile=str(a))) == [str(a.resolve())]
+        assert hub.call_each([Call("echo", "whoami", {})], opts(fake_claude, profile=str(b))) == [str(b.resolve())]
+        assert hub.call_each([Call("external", "hi", {})], opts(fake_claude, profile=str(b))) == ["{}"]
+        # A client without a profile never routes to a folder another client pinned.
+        out = hub.call_each([Call("external", "hi", {})], opts(fake_claude))
+        assert isinstance(out[0], ToolFailed) and "unknown server 'external'" in out[0].reason
+        assert "external" not in {e.name for e in hub.servers(opts(fake_claude))}
+        assert hub.call_each([Call("echo", "whoami", {})], opts(fake_claude)) == ["default"]
+    finally:
+        hub.close()
+
+
+def test_model_call_on_a_secondary_profile_fails_discovery(fake_claude: tuple[str, ...], home: Path) -> None:
+    work = home / ".claude-work"
+    work.mkdir()
+    (work / "settings.json").write_text("{}")
+    (work / "fake.json").write_text(json.dumps({"cost": "0.5", "bad_from": 1}))
+    hub = Hub()
+    try:
+        assert hub.call_each([Call("echo", "echo", {"d": 1})], opts(fake_claude)) == ['{"d": 1}']  # default only
+        with pytest.raises(ModelWasCalled):
+            hub.servers(opts(fake_claude))  # never a partial list
+        with pytest.raises(ModelWasCalled):
+            hub.call_each([Call("ghost", "x", {})], opts(fake_claude))  # routing that starts `work` fails the same way
+    finally:
+        hub.close()
+
+
+def test_burst_boot_model_call_poisons_the_pool(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    boots: list[int] = []
+
+    class StubWorker:
+        def __init__(self, **_: object) -> None:
+            self.boot_seconds = 0.0
+
+        def start(self) -> StubWorker:
+            boots.append(1)
+            if len(boots) >= 2:
+                raise ModelWasCalled("the burst worker reported a cost")
+            return self
+
+        def alive(self) -> bool:
+            return True
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(daemon, "Worker", StubWorker)
+    pool = Pool(Profile("p", tmp_path, "config"), Mode(), Options(), settings=PoolSettings(burst_after=0.1), base_deny=(),
+                negative=NegativeCache(60), generation=0, log=lambda _: None)
+    first = pool.acquire()
+    with pytest.raises(ModelWasCalled, match="burst"):
+        pool.acquire()  # the burst boot failed: the waiter gets it although a live worker exists
+    pool.release(first)
+    with pytest.raises(ModelWasCalled, match="burst"):
+        pool.acquire()  # the live worker is not handed out again
+    time.sleep(0.3)
+    assert len(boots) == 2 and pool.count() == 0  # never retried
+
+
+def test_concurrent_reads_never_see_a_partial_registry(fake_claude: tuple[str, ...], home: Path) -> None:
+    (home / ".claude" / "fake.json").write_text(json.dumps({"extra": [f"srv{i:03d}" for i in range(120)]}))
+    hub = Hub()
+    options = opts(fake_claude)
+    try:
+        expected = len(hub.servers(options))
+        assert expected >= 125
+        errors: list[BaseException] = []
+        counts: list[int] = []
+        stop = time.monotonic() + 2.0
+
+        def read() -> None:
+            while time.monotonic() < stop:
+                try:
+                    counts.append(len(hub.servers(options)))
+                    assert hub.schema("srv007", "hi", options).name == "hi"
+                except BaseException as exc:
+                    errors.append(exc)
+
+        def write() -> None:
+            while time.monotonic() < stop:
+                try:
+                    hub.call_each([Call("srv001", "hi", {})], options)
+                except BaseException as exc:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=read) for _ in range(4)] + [threading.Thread(target=write) for _ in range(3)]
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)  # switch threads as often as possible, so an unlocked table would be caught mid-update
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        finally:
+            sys.setswitchinterval(interval)
+        assert errors == [] and counts and set(counts) == {expected}
+    finally:
+        hub.close()
+
+
+def test_refresh_isolates_old_calls_caches_and_writes(fake_claude: tuple[str, ...], home: Path, tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    log = tmp_path / "exec.log"
+    monkeypatch.setenv("FAKE_EXEC_LOG", str(log))
+    hub = Hub()
+    options = opts(fake_claude)
+    read = [Call("echo", "sleep", {"seconds": 1.5})]
+
+    def upstream() -> int:
+        return sum(line.endswith(" mcp__echo__sleep") for line in log.read_text().splitlines()) if log.exists() else 0
+
+    try:
+        hub.call_each([Call("echo", "echo", {})], options)
+        old_pool = hub._pools[(str((home / ".claude").resolve()), options.mode)]
+        results: dict[str, object] = {}
+        first = threading.Thread(target=lambda: results.update(a=hub.call_each(read, options, 30)))
+        first.start()
+        wait_until(lambda: upstream() == 1)
+        hub.refresh()
+        # An identical read after the refresh must not join the old in-flight call...
+        second = threading.Thread(target=lambda: results.update(b=hub.call_each(read, options, 30)))
+        second.start()
+        first.join()
+        second.join()
+        assert results["a"] == results["b"] == ['{"seconds": 1.5}']
+        assert upstream() == 2
+        coalesce = hub.status()["coalesce"]
+        assert coalesce["leads"] == 1 and coalesce["joins"] == 0  # ty: ignore[not-subscriptable]
+        # ...and the next one is served by the new generation's answer.
+        assert hub.call_each(read, options, 30) == ['{"seconds": 1.5}'] and upstream() == 2
+        # A retired pool's late write never lands in the new generation.
+        snapshots = dict(hub._snapshots)
+        hub._record(old_pool, [ServerInfo("stale", "connected")], [], ())
+        assert hub._snapshots == snapshots
+    finally:
+        hub.close()
+
+
+def test_expired_failure_is_rechecked_on_a_new_worker(fake_claude: tuple[str, ...], home: Path, tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    ok = tmp_path / "locked-ok"
+    monkeypatch.setenv("FAKE_LOCKED_OK_FILE", str(ok))
+    hub = Hub(settings=PoolSettings(negative_ttl=1.0, burst_idle=0.2, last_idle=0.2))
+    options = opts(fake_claude)
+    try:
+        out = hub.call_each([Call("locked", "hi", {})], options)
+        assert isinstance(out[0], ToolFailed) and "claude mcp login locked" in out[0].reason
+        ok.touch()  # the user logs in
+        out = hub.call_each([Call("locked", "hi", {})], options)
+        assert isinstance(out[0], ToolFailed)  # inside the deny period: fails fast, no new worker
+        assert hub.status()["pools"][0]["spawned"] == 1  # ty: ignore[not-subscriptable]
+        wait_until(lambda: hub.worker_count() == 0)  # every worker reaped
+        time.sleep(1.0)
+        assert hub.call_each([Call("locked", "hi", {})], options) == ["{}"]
+        assert hub.status()["negative_cache"] == []
+    finally:
+        hub.close()
+
+
+def test_negative_cache_is_scoped_to_the_server_configuration(fake_claude: tuple[str, ...], home: Path) -> None:
+    hub = Hub()
+    try:
+        assert isinstance(hub.call_each([Call("locked", "hi", {})], opts(fake_claude))[0], ToolFailed)
+        healthy = opts((*fake_claude, "--fake-locked-ok"))
+        assert hub.call_each([Call("locked", "hi", {})], healthy) == ["{}"]
+        pools = {tuple(p["workers"][0]["deny"]) for p in hub.status()["pools"]}  # ty: ignore[not-iterable]
+        assert pools == {()}  # the healthy configuration never denied it
+    finally:
+        hub.close()
+
+
+def test_specs_follow_an_offer_change(fake_claude: tuple[str, ...], home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_COLLIDE_FROM", "3")  # from turn 3, echo owns extra__hi and echo__extra drops hi
+    hub = Hub()
+    options = opts(fake_claude)
+    try:
+        assert "hi" in {s.name for s in hub.tools("echo-extra", options)}
+        for _ in range(3):
+            hub.call_each([Call("echo", "echo", {})], options)
+        assert hub.call_each([Call("echo", "extra__hi", {})], options) == ["echo:extra__hi"]
+        assert "extra__hi" in {s.name for s in hub.tools("echo", options)}
+        assert "hi" not in {s.name for s in hub.tools("echo-extra", options)}
+        entry = next(e for e in hub.servers(options) if e.name == "echo")
+        assert "extra__hi" in {s.name for s in entry.tools}
+    finally:
+        hub.close()
+
+
+def test_custom_socket_folder_is_checked_not_changed_and_relative_paths_work(
+        fake_claude: tuple[str, ...], home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = Path(tempfile.mkdtemp(prefix="cmcp"))
+    shared, relative = root / "pub" / "d.sock", root / "private" / "daemon.sock"
+    try:
+        shared.parent.mkdir()
+        shared.parent.chmod(0o755)
+        with Client(claude=fake_claude, socket_path=shared, autostart=False) as c, \
+                pytest.raises(DaemonError, match="no claude-mcp-call daemon"):
+            c.status()
+        assert stat.S_IMODE(shared.parent.stat().st_mode) == 0o755
+        with client(fake_claude, socket_path=shared) as c:
+            assert c["echo"].echo(s=1) == '{"s": 1}'
+        assert stat.S_IMODE(shared.parent.stat().st_mode) == 0o755 and stat.S_IMODE(shared.lstat().st_mode) == 0o600
+        assert stop_daemon(shared)
+        loose = root / "loose"
+        loose.mkdir()
+        loose.chmod(0o777)
+        with Client(claude=fake_claude, socket_path=loose / "d.sock") as c, pytest.raises(DaemonError, match="writable only by you"):
+            c.status()
+        assert stat.S_IMODE(loose.stat().st_mode) == 0o777
+        monkeypatch.chdir(root)
+        with client(fake_claude, socket_path="private/daemon.sock") as c:
+            assert c["echo"].echo(r=1) == '{"r": 1}'
+        assert stat.S_ISSOCK(relative.lstat().st_mode) and not (root / "private" / "private").exists()
+        assert stat.S_IMODE(relative.parent.stat().st_mode) == 0o700
+        assert stop_daemon(Path("private/daemon.sock"))
+    finally:
+        for path in (shared, relative):
+            stop_daemon(path, timeout=5)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_unserializable_input_leaves_nothing_pending(fake_claude: tuple[str, ...], sock: Path) -> None:
+    with client(fake_claude) as c:
+        c["echo"].echo()
+        for _ in range(3):
+            with pytest.raises(TypeError):
+                c["echo"].echo(bad=object())
+        assert c._conn is not None and c._conn._pending == {}
+        assert c["echo"].echo(n=1) == '{"n": 1}'

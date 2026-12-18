@@ -193,6 +193,10 @@ class Registry:
             return by_slug[key]
         return key if key in names else None
 
+    def name_for(self, key: str) -> str | None:
+        """The server name an alias, slug or name stands for, or None."""
+        return self._name_for(key)
+
     def resolve(self, key: str, profile: str | None = None) -> ServerEntry:
         """The entry for an alias, slug or name. Routes to the profile where it is connected; raises
         RegistryError with the fix when it is ambiguous, unknown, or cannot answer."""

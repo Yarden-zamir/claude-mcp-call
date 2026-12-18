@@ -38,6 +38,23 @@ Temporary `XDG_CACHE_HOME`, default profile, real Claude Code, Slack plugin `sla
   holds an exclusive `flock` for the daemon's life; a socket file without a lock holder is stale and replaced.
   On shutdown the socket is unlinked and the lock released before workers close, so a new daemon can start at once.
 
+## Review round 1 changes
+
+- Discovery is published per resolved profile folder and mode as immutable snapshots; every lookup builds a
+  private `Registry`, so readers never see a table mid-update and two folders both named `.claude` stay apart.
+  An unpinned client routes only among discovered and configured profiles.
+- `ModelWasCalled` from any worker of a pool (boot, burst boot, call, discovery) poisons that pool until refresh,
+  and always propagates, also from a non-default profile during listing or routing.
+- `refresh` starts a new generation: new pools, snapshots, coalescer and negative cache. Old work settles its own
+  waiters and cannot write into the new generation.
+- The negative cache is keyed by pool (profile folder and full mode). An expired entry makes the next call to that
+  server re-discover on a newly started worker before the call is rejected.
+- Specs are published again whenever a worker's offer or server view changes after a call (measured cost: under
+  1 ms when unchanged). Warm outliers of 0.3–0.9 s seen in live runs come from the upstream call, not publishing.
+- Socket paths are made absolute up front; only the application's own cache folder is chmodded, any other existing
+  folder is validated only. Requests are serialized before a future is registered.
+- `servers()` returns entries with tool specs in both modes.
+
 ## For Slice 3 / 4
 
 - `OfferChanged` crosses the wire as its own class: surface it as retryable.

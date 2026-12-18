@@ -17,7 +17,9 @@ FAKE_SKIP_INIT (no system:init), FAKE_STALE (send only older history). FAKE_CLEA
 turns. FAKE_HELPER_PIDFILE starts a helper that inherits stdout/stderr and writes its pid there.
 `--mcp-config` files must exist (inline JSON is fine); their servers connect with one tool `hi`.
 Like Claude Code, servers named in the `--settings` file's `deniedMcpServers` are left out. A profile folder's
-`fake.json` (`{"extra": ["name"]}`) adds connected servers with one tool `hi` to that profile only. `echo/sleep`
+`fake.json` (`{"extra": ["name"]}`) adds connected servers with one tool `hi` to that profile only; its `cost`
+and `bad_from` override FAKE_COST and FAKE_BAD_FROM for that profile. `locked` is connected with tool `hi` when
+the command line has `--fake-locked-ok` or the file FAKE_LOCKED_OK_FILE exists at start. `echo/sleep`
 waits `seconds`; `echo/whoami` answers the profile folder (or `default`).
 """
 
@@ -116,8 +118,14 @@ class Fake:
         self.extra: list[str] = []
         self.denied: set[str] = set()
         profile = Path(os.environ["CLAUDE_CONFIG_DIR"]) if os.environ.get("CLAUDE_CONFIG_DIR") else Path.home() / ".claude"
+        global COST, BAD_FROM
         with contextlib.suppress(OSError, ValueError):
-            self.extra += list(json.loads((profile / "fake.json").read_text()).get("extra", []))
+            knobs = json.loads((profile / "fake.json").read_text())
+            self.extra += list(knobs.get("extra", []))
+            COST = str(knobs.get("cost", COST))
+            BAD_FROM = int(knobs.get("bad_from", BAD_FROM))
+        ok_file = os.environ.get("FAKE_LOCKED_OK_FILE")
+        self.locked_ok = "--fake-locked-ok" in argv or bool(ok_file and Path(ok_file).exists())
         args = iter(argv)
         for arg in args:
             if arg == "--settings":
@@ -172,7 +180,8 @@ class Fake:
              "transport": "stdio", "tools": echo_tools},
             {"name": "echo__extra", "status": "connected", "source": "user",
              "tools": [] if lists_follow else [{"name": "hi"}]},
-            {"name": "locked", "status": "needs-auth", "source": "user"},
+            {"name": "locked", "status": "connected", "source": "user", "tools": [{"name": "hi"}]} if self.locked_ok
+            else {"name": "locked", "status": "needs-auth", "source": "user"},
             {"name": "slow", "status": "connected" if self.slow_connected(True) else "pending", "source": "plugin"},
             {"name": "claude.ai Echo", "status": "connected", "source": "claudeai"},
             *({"name": name, "status": "connected", "source": "dynamic", "tools": [{"name": "hi"}]} for name in self.extra),
@@ -185,6 +194,8 @@ class Fake:
         names += [f"mcp__{re.sub(r'[^A-Za-z0-9_-]', '_', name)}__hi" for name in self.extra]
         if self.slow_connected(False):
             names.append("mcp__slow__hi")
+        if self.locked_ok:
+            names.append("mcp__locked__hi")
         owner = "echo" if self.collided() and not COLLIDE_SAME_DEF else ""
         names = [n for n in names if not self.denied_wire(n)]
         return [{"name": n, "description": f"tool {n}" + (f" of {owner}" if owner and n == "mcp__echo__extra__hi" else ""),

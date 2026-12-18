@@ -285,6 +285,7 @@ def encode_entry(entry: ServerEntry) -> dict[str, object]:
         "info": {"name": info.name, "status": info.status, "source": info.source, "transport": info.transport,
                  "scope": info.scope, "error": info.error, "read_only_tools": sorted(info.read_only_tools),
                  "tool_names": sorted(info.tool_names), "tools_known": info.tools_known},
+        "tools": [encode_spec(s) for s in entry.tools],
     }
 
 
@@ -301,7 +302,8 @@ def decode_entry(data: object) -> ServerEntry:
     )
     profile = Profile(_str(p.get("name"), "profile.name"), Path(_str(p.get("path"), "profile.path")),
                       _str(p.get("source", ""), "profile.source"))
-    return ServerEntry(profile, info, _str(raw.get("slug"), "entry.slug"))
+    tools = tuple(decode_spec(s) for s in _list(raw.get("tools", []), "entry.tools"))
+    return ServerEntry(profile, info, _str(raw.get("slug"), "entry.slug"), tools)
 
 
 ERRORS: dict[str, type[Exception]] = {cls.__name__: cls for cls in (
@@ -382,54 +384,61 @@ class Coalescer:
                     "inflight": len(self._inflight)}
 
 
-type NegKey = tuple[str, str | None, str]  # (profile folder, cwd, server name)
+type PoolKey = tuple[str, Mode]  # (resolved profile folder, mode)
 
 
 class NegativeCache:
-    """Servers a worker reported `failed` or `needs-auth`. New workers of that profile deny them for `ttl`, so they
-    boot without waiting on dead endpoints. The last report stays as the server's diagnostic until a worker sees the
-    server again or `clear()` (refresh) runs."""
+    """Servers a worker reported `failed` or `needs-auth`, per pool (profile folder and full mode, so the same name
+    under another `claude` command, cwd or MCP config is unaffected). New workers of that pool deny them for `ttl`,
+    so they boot without waiting on dead endpoints. The last report stays as the server's diagnostic until a worker
+    sees the server again or the cache is replaced (refresh); `expired` says when it is worth checking again."""
 
     def __init__(self, ttl: float):
         self.ttl = ttl
         self._lock = threading.Lock()
-        self._entries: dict[NegKey, tuple[float, ServerInfo]] = {}
+        self._entries: dict[tuple[PoolKey, str], tuple[float, ServerInfo]] = {}
 
-    def note(self, profile: Profile, cwd: str | None, infos: Iterable[ServerInfo]) -> None:
+    def note(self, pool: PoolKey, infos: Iterable[ServerInfo]) -> None:
         now = time.monotonic()
         with self._lock:
             for info in infos:
-                key = (str(profile.path), cwd, info.name)
+                key = (pool, info.name)
                 if info.status in DEAD_STATUSES:
                     self._entries[key] = (now + self.ttl, info)
                 elif info.status != "disabled":
                     self._entries.pop(key, None)
 
-    def denied(self, profile: Profile, cwd: str | None) -> tuple[str, ...]:
+    def denied(self, pool: PoolKey) -> tuple[str, ...]:
         now = time.monotonic()
         with self._lock:
-            return tuple(sorted(k[2] for k, (until, _) in self._entries.items()
-                                if k[0] == str(profile.path) and k[1] == cwd and until > now))
+            return tuple(sorted(name for (p, name), (until, _) in self._entries.items() if p == pool and until > now))
 
-    def known(self, profile: Profile, cwd: str | None) -> dict[str, ServerInfo]:
+    def known(self, pool: PoolKey) -> dict[str, ServerInfo]:
         with self._lock:
-            return {k[2]: info for k, (_, info) in self._entries.items() if k[0] == str(profile.path) and k[1] == cwd}
+            return {name: info for (p, name), (_, info) in self._entries.items() if p == pool}
 
-    def clear(self) -> None:
+    def expired(self, pool: PoolKey, name: str) -> bool:
+        """True when `name` was reported dead in this pool and its deny period is over."""
         with self._lock:
-            self._entries.clear()
+            entry = self._entries.get((pool, name))
+            return entry is not None and entry[0] <= time.monotonic()
 
     def rows(self) -> list[dict[str, object]]:
         now = time.monotonic()
         with self._lock:
-            return [{"profile": k[0], "cwd": k[1], "server": k[2], "status": info.status,
-                     "denied_for": round(max(0.0, until - now), 1)} for k, (until, info) in sorted(self._entries.items(), key=str)]
+            items = sorted(self._entries.items(), key=lambda kv: (kv[0][0][0], str(kv[0][0][1]), kv[0][1]))
+            return [{"profile": pool[0], "cwd": pool[1].cwd, "server": name, "status": info.status,
+                     "denied_for": round(max(0.0, until - now), 1)} for (pool, name), (until, info) in items]
 
 
 # --- The burst pool -----------------------------------------------------------------------------------
 
 
-type PoolKey = tuple[str, Mode]
+class PoolRetired(DaemonError):
+    """The pool was replaced by a refresh; take the current one."""
+
+
+BURST_BACKOFF = 5.0
 
 
 @dataclass(eq=False)
@@ -441,7 +450,9 @@ class Slot:
     worker: Worker | None = None
     busy: bool = False
     retire: bool = False
+    created: float = field(default_factory=time.monotonic)
     last_used: float = field(default_factory=time.monotonic)
+    seen: object = None  # the worker's offer and server view when the hub last published it
 
     @property
     def booting(self) -> bool:
@@ -450,52 +461,79 @@ class Slot:
 
 class Pool:
     """Workers of one key. `acquire` hands out an idle worker (most recently used first, so extra ones age out),
-    boots the first one, and starts one burst worker at a time when every worker stayed busy for `burst_after`."""
+    boots the first one, and starts one burst worker at a time when every worker stayed busy for `burst_after`.
+
+    A `ModelWasCalled` from any of its workers (booting or calling) poisons the pool: every waiting and later
+    `acquire` raises it, no worker is started again and idle workers close, until a refresh replaces the pool."""
 
     def __init__(self, profile: Profile, mode: Mode, options: Options, *, settings: PoolSettings,
-                 base_deny: Iterable[str], negative: NegativeCache, log: Callable[[str], None]):
+                 base_deny: Iterable[str], negative: NegativeCache, generation: int, log: Callable[[str], None]):
         self.profile = profile
         self.mode = mode
         self.key: PoolKey = (str(profile.path), mode)
+        self.generation = generation
         self.timeout = options.timeout
         self.connect_timeout = options.connect_timeout
         self.settings = settings
         self.base_deny: tuple[str, ...] = tuple(sorted(set(base_deny)))
         self.precedence_checked = False
-        self._negative = negative
+        self.negative = negative
         self._log = log
         self._cv = threading.Condition()
         self._slots: list[Slot] = []
         self._failures = 0
         self._last_error: BaseException | None = None
+        self._poison: ModelWasCalled | None = None
+        self._retired = False
         self._closed = False
+        self._burst_blocked_until = 0.0
         self.spawned = 0
 
     def spawn_deny(self) -> tuple[str, ...]:
-        return tuple(sorted(set(self.base_deny) | set(self._negative.denied(self.profile, self.mode.cwd))))
+        return tuple(sorted(set(self.base_deny) | set(self.negative.denied(self.key))))
 
-    def acquire(self) -> Slot:
+    def acquire(self, *, newer_than: float = 0.0) -> Slot:
+        """An idle worker for exclusive use. `newer_than` (a monotonic time) asks for a worker started after it:
+        idle older ones are closed to make room, and a new one boots."""
         started = time.monotonic()
-        with self._cv:
-            failures = self._failures
-            while True:
-                if self._closed:
-                    raise WorkerError("the worker pool is closed")
-                idle = [s for s in self._slots if s.worker is not None and not s.busy and not s.retire]
-                if idle:
-                    slot = max(idle, key=lambda s: s.last_used)
-                    slot.busy = True
-                    return slot
-                live = [s for s in self._slots if not s.retire]
-                if self._failures > failures and not live and self._last_error is not None:
-                    raise self._last_error
-                waited = time.monotonic() - started
-                if not live:
-                    self._spawn(burst=False)
-                elif (len(live) < self.settings.max_workers and waited >= self.settings.burst_after
-                      and not any(s.booting for s in live)):
-                    self._spawn(burst=True)
-                self._cv.wait(self.settings.burst_after - waited if waited < self.settings.burst_after else 0.25)
+        doomed: list[Worker] = []
+        try:
+            with self._cv:
+                failures = self._failures
+                while True:
+                    if self._closed:
+                        raise WorkerError("the worker pool is closed")
+                    if self._poison is not None:
+                        raise self._poison
+                    if self._retired:
+                        raise PoolRetired("the worker pool was refreshed")
+                    live = [s for s in self._slots if not s.retire]
+                    fits = [s for s in live if s.created >= newer_than]
+                    idle = [s for s in fits if s.worker is not None and not s.busy]
+                    if idle:
+                        slot = max(idle, key=lambda s: s.last_used)
+                        slot.busy = True
+                        return slot
+                    if self._failures > failures and not fits and self._last_error is not None:
+                        raise self._last_error
+                    waited = time.monotonic() - started
+                    if not fits:
+                        for slot in [s for s in live if s.worker is not None and not s.busy]:
+                            if len(live) < self.settings.max_workers:
+                                break
+                            self._slots.remove(slot)
+                            live.remove(slot)
+                            if slot.worker is not None:
+                                doomed.append(slot.worker)
+                        if len(live) < self.settings.max_workers:
+                            self._spawn(burst=bool(live))
+                    elif (len(live) < self.settings.max_workers and waited >= self.settings.burst_after
+                          and not any(s.booting for s in live) and time.monotonic() >= self._burst_blocked_until):
+                        self._spawn(burst=True)
+                    self._cv.wait(self.settings.burst_after - waited if waited < self.settings.burst_after else 0.25)
+        finally:
+            for worker in doomed:
+                worker.close()
 
     def _spawn(self, *, burst: bool) -> None:
         slot = Slot(self.spawn_deny(), burst)
@@ -512,18 +550,22 @@ class Pool:
             worker.start()
         except BaseException as exc:
             self._log(f"worker for profile {self.profile.name!r} failed to start: {exc}")
+            if isinstance(exc, ModelWasCalled):
+                self.poison(exc)
             with self._cv:
                 if slot in self._slots:
                     self._slots.remove(slot)
                 self._failures += 1
                 self._last_error = exc
+                if slot.burst:
+                    self._burst_blocked_until = time.monotonic() + BURST_BACKOFF
                 self._cv.notify_all()
             return
         self._log(f"worker for profile {self.profile.name!r} ready in {worker.boot_seconds:.2f} s"
                   f"{' (burst)' if slot.burst else ''}, deny={list(slot.deny)}")
         discard = False
         with self._cv:
-            if self._closed or slot.retire or slot not in self._slots:
+            if self._closed or self._poison is not None or slot.retire or slot not in self._slots:
                 discard = True
                 if slot in self._slots:
                     self._slots.remove(slot)
@@ -533,6 +575,26 @@ class Pool:
             self._cv.notify_all()
         if discard:
             worker.close()
+
+    def poison(self, exc: ModelWasCalled) -> None:
+        """Fail closed after a possible real model call: refuse every acquire and close idle workers."""
+        doomed: list[Worker] = []
+        with self._cv:
+            if self._poison is None:
+                self._poison = exc
+                self._log(f"pool of profile {self.profile.name!r} refuses work until refresh: {exc}")
+            for slot in list(self._slots):
+                slot.retire = True
+                if slot.worker is not None and not slot.busy:
+                    self._slots.remove(slot)
+                    doomed.append(slot.worker)
+            self._cv.notify_all()
+        for worker in doomed:
+            worker.close()
+
+    @property
+    def poisoned(self) -> ModelWasCalled | None:
+        return self._poison
 
     def release(self, slot: Slot, *, retire: bool = False) -> None:
         """Give a worker back. A broken, dead or retired worker is closed instead."""
@@ -570,9 +632,10 @@ class Pool:
         return len(doomed)
 
     def retire_all(self) -> None:
-        """Close idle workers now; busy ones close when released, booting ones when ready."""
+        """Refuse new work and close idle workers now; busy ones close when released, booting ones when ready."""
         doomed: list[Worker] = []
         with self._cv:
+            self._retired = True
             for slot in list(self._slots):
                 slot.retire = True
                 if slot.worker is not None and not slot.busy:
@@ -604,8 +667,10 @@ class Pool:
                 **({} if s.worker is None else {"turns": s.worker.turns, "calls": s.worker.calls_made,
                                                 "boot_seconds": round(s.worker.boot_seconds, 3)}),
             } for s in self._slots]
+            poison = str(self._poison) if self._poison is not None else None
         return {"profile": self.profile.name, "profile_dir": str(self.profile.path), **self.mode.describe(),
-                "base_deny": list(self.base_deny), "spawned": self.spawned, "workers": workers}
+                "base_deny": list(self.base_deny), "spawned": self.spawned, "generation": self.generation,
+                "poisoned": poison, "workers": workers}
 
 
 # --- The hub ------------------------------------------------------------------------------------------
@@ -620,9 +685,28 @@ def _discovery_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
 
 
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    """What one profile folder offers in one mode, published as a whole: servers and the matching tool specs."""
+
+    infos: tuple[ServerInfo, ...]
+    specs: tuple[ToolSpec, ...]
+
+
+def _seen(worker: Worker) -> object:
+    """A worker's offer and server view: when it changes, its specs must be published again."""
+    return worker.conversation.snapshot_version(), tuple(worker.servers())
+
+
 class Hub:
-    """Pools, registries, coalescing and the negative cache for every client of one process (the daemon, or a
-    `Client(daemon=False)`). Thread-safe."""
+    """Pools, discovery, coalescing and the negative cache for every client of one process (the daemon, or a
+    `Client(daemon=False)`). Thread-safe.
+
+    Discovery is kept per resolved profile folder and mode, as immutable snapshots; every lookup builds its own
+    `Registry` from them, so readers never see a half-updated table. A client without a profile routes only among
+    the discovered and configured profiles, never to a folder another client pinned. `refresh` starts a new
+    generation: pools, snapshots, the coalescer and the negative cache are replaced, and work still running in the
+    old generation settles its own waiters without writing into the new one."""
 
     def __init__(self, *, config: Config | None = None, settings: PoolSettings | None = None,
                  log: Callable[[str], None] | None = None):
@@ -630,13 +714,13 @@ class Hub:
         self._fixed_config = config
         self._log = log or (lambda _: None)
         self._lock = threading.RLock()
+        self._generation = 0
         self._pools: dict[PoolKey, Pool] = {}
         self._retiring: list[Pool] = []
-        self._registries: dict[Mode, Registry] = {}
-        self._specs: dict[tuple[Mode, str], tuple[ToolSpec, ...]] = {}
-        self._discovered: dict[tuple[Mode, str], float] = {}
-        self._discovery_locks: dict[tuple[Mode, str], threading.Lock] = {}
-        self._profile_errors: dict[tuple[Mode, str], str] = {}
+        self._snapshots: dict[PoolKey, Snapshot] = {}
+        self._discovered: dict[PoolKey, int] = {}  # -> generation
+        self._discovery_locks: dict[PoolKey, threading.Lock] = {}
+        self._profile_errors: dict[PoolKey, str] = {}
         self.negative = NegativeCache(self.settings.negative_ttl)
         self.coalescer = Coalescer()
         self.dispatched = 0
@@ -675,135 +759,188 @@ class Hub:
     def _profile(self, spec: str | None) -> Profile:
         return resolve_profile(spec, self._profiles, self.config())
 
-    def _registry(self, mode: Mode) -> Registry:
-        with self._lock:
-            registry = self._registries.get(mode)
-            if registry is None:
-                default = self._default_profile()
-                config = self.config()
-                registry = Registry(replace(config, default_profile=default.name) if default else config)
-                self._registries[mode] = registry
-            return registry
-
     def _pool(self, profile: Profile, options: Options) -> Pool:
         with self._lock:
             key: PoolKey = (str(profile.path), options.mode)
             pool = self._pools.get(key)
             if pool is None:
                 pool = Pool(profile, options.mode, options, settings=self.settings,
-                            base_deny={*options.mode.deny, *self.config().deny}, negative=self.negative, log=self._log)
+                            base_deny={*options.mode.deny, *self.config().deny}, negative=self.negative,
+                            generation=self._generation, log=self._log)
                 self._pools[key] = pool
             return pool
 
-    # -- discovery and routing --
+    # -- snapshots --
 
-    def _record(self, mode: Mode, profile: Profile, infos: Sequence[ServerInfo], specs: Sequence[ToolSpec] | None,
-                deny: Sequence[str]) -> None:
-        """Update the registry from a worker's view. Servers this worker was told to deny because they were dead
-        keep their last diagnostic."""
-        self.negative.note(profile, mode.cwd, infos)
+    def _view(self, mode: Mode, profiles: Sequence[Profile]) -> Registry:
+        """A private registry over the snapshots of `profiles` (their names are unique within the list)."""
+        with self._lock:
+            snaps = [(p, self._snapshots.get((str(p.path), mode))) for p in profiles]
+            config = self.config()
+        default = self._default_profile()
+        names = {p.name for p in profiles}
+        registry = Registry(replace(config, default_profile=default.name) if default and default.name in names else config)
+        for profile, snap in snaps:
+            if snap is not None:
+                registry.add(profile, snap.infos, snap.specs)
+        return registry
+
+    def _record(self, pool: Pool, infos: Sequence[ServerInfo], specs: Sequence[ToolSpec] | None, deny: Sequence[str]) -> None:
+        """Publish a worker's view of its profile. Servers this worker denied because they were dead keep their
+        last diagnostic. Writes from a pool of an older generation are dropped."""
+        if pool.generation != self._generation:
+            return
+        pool.negative.note(pool.key, infos)
         observed = {i.name: i for i in infos}
-        for name, info in self.negative.known(profile, mode.cwd).items():
+        for name, info in pool.negative.known(pool.key).items():
             if name in deny and (name not in observed or observed[name].status == "disabled"):
                 observed[name] = info
         with self._lock:
-            key = (mode, profile.name)
-            if specs is None:
-                kept = self._specs.get(key, ())
-            else:
-                kept = tuple(specs)
-                self._specs[key] = kept
-            self._registry(mode).add(profile, observed.values(), kept)
+            if pool.generation != self._generation:
+                return
+            old = self._snapshots.get(pool.key)
+            kept = tuple(specs) if specs is not None else (old.specs if old is not None else ())
+            self._snapshots[pool.key] = Snapshot(tuple(observed.values()), kept)
+
+    def _publish(self, pool: Pool, slot: Slot, *, force: bool = False) -> None:
+        """Publish the servers of a worker, and its tool specs too when its offer or server view changed."""
+        worker = slot.worker
+        assert worker is not None
+        seen = _seen(worker)
+        specs: list[ToolSpec] | None = None
+        if force or seen != slot.seen:
+            specs = worker.tool_specs()  # may re-read mcp_status
+            seen = _seen(worker)
+        slot.seen = seen
+        self._record(pool, worker.servers(), specs, slot.deny)
+
+    # -- discovery and routing --
 
     def _discover(self, profiles: Sequence[Profile], options: Options, *, strict: bool) -> None:
+        """Make sure each profile has a snapshot in this mode. A profile that fails to start is an error when
+        `strict`, else noted; ModelWasCalled always propagates."""
         mode = options.mode
-        todo = [p for p in profiles if (mode, p.name) not in self._discovered]
+        with self._lock:
+            todo = [p for p in profiles if self._discovered.get((str(p.path), mode)) != self._generation]
         if not todo:
-            return
-        if len(todo) == 1:
-            try:
-                self._discover_one(todo[0], options)
-            except (WorkerError, ModelWasCalled) as exc:
-                if strict:
-                    raise
-                with self._lock:
-                    self._profile_errors[(mode, todo[0].name)] = str(exc)
             return
         errors: list[BaseException] = []
 
         def run(profile: Profile) -> None:
             try:
                 self._discover_one(profile, options)
-            except (WorkerError, ModelWasCalled) as exc:
-                with self._lock:
-                    self._profile_errors[(mode, profile.name)] = str(exc)
+            except ModelWasCalled as exc:
                 errors.append(exc)
+            except WorkerError as exc:
+                with self._lock:
+                    self._profile_errors[(str(profile.path), mode)] = str(exc)
+                if strict:
+                    errors.append(exc)
 
-        threads = [threading.Thread(target=run, args=(p,), daemon=True) for p in todo]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        if strict and errors:
-            raise errors[0]
+        if len(todo) == 1:
+            run(todo[0])
+        else:
+            threads = [threading.Thread(target=run, args=(p,), daemon=True) for p in todo]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        model = [e for e in errors if isinstance(e, ModelWasCalled)]
+        if model or errors:
+            raise (model or errors)[0]
 
-    def _discover_one(self, profile: Profile, options: Options) -> None:
-        mode = options.mode
-        key = (mode, profile.name)
+    def _discover_one(self, profile: Profile, options: Options, *, fresh: Callable[[], bool] | None = None) -> None:
+        """Discover one profile folder. With `fresh`, re-discover on a newly started worker while `fresh()` still
+        says it is needed."""
+        key: PoolKey = (str(profile.path), options.mode)
         with self._lock:
             lock = self._discovery_locks.setdefault(key, threading.Lock())
         with lock:
-            if key in self._discovered:
-                return
-            pool = self._pool(profile, options)
-            while True:
-                slot = pool.acquire()
-                worker = slot.worker
-                assert worker is not None
+            for _ in range(3):
+                with self._lock:
+                    generation = self._generation
+                    done = self._discovered.get(key) == generation
+                if done and (fresh is None or not fresh()):
+                    return
+                pool = self._pool(profile, options)
                 try:
-                    infos = worker.servers()
-                    specs = worker.tool_specs()
-                except BaseException:
-                    pool.release(slot)
-                    raise
-                self._record(mode, profile, infos, specs, slot.deny)
-                # Claude Code hides a plugin when a claude.ai connector duplicates it: deny that connector once and
-                # restart, so the pool offers the plugin.
-                duplicates = set(self._registry(mode).denies(profile)) - set(pool.base_deny)
-                if duplicates and not pool.precedence_checked:
-                    pool.precedence_checked = True
-                    pool.base_deny = tuple(sorted(set(pool.base_deny) | duplicates))
-                    self._log(f"profile {profile.name!r}: denying duplicate connectors {sorted(duplicates)} and restarting")
-                    pool.release(slot, retire=True)
+                    self._observe(pool, newer_than=time.monotonic() if fresh is not None and done else 0.0)
+                except PoolRetired:
                     continue
-                pool.precedence_checked = True
+                with self._lock:
+                    if self._generation == generation:
+                        self._discovered[key] = generation
+                        self._profile_errors.pop(key, None)
+                        return
+            raise WorkerError(f"profile {profile.name!r} could not be discovered: the hub kept refreshing")
+
+    def _observe(self, pool: Pool, *, newer_than: float = 0.0) -> None:
+        while True:
+            slot = pool.acquire(newer_than=newer_than)
+            try:
+                self._publish(pool, slot, force=True)
+            except ModelWasCalled as exc:
+                pool.poison(exc)
                 pool.release(slot)
-                break
-            with self._lock:
-                self._discovered[key] = time.monotonic()
-                self._profile_errors.pop(key, None)
+                raise
+            except BaseException:
+                pool.release(slot)
+                raise
+            # Claude Code hides a plugin when a claude.ai connector duplicates it: deny that connector once and
+            # restart, so the pool offers the plugin.
+            duplicates = set(self._view(pool.mode, [pool.profile]).denies(pool.profile)) - set(pool.base_deny)
+            if duplicates and not pool.precedence_checked:
+                pool.precedence_checked = True
+                pool.base_deny = tuple(sorted(set(pool.base_deny) | duplicates))
+                self._log(f"profile {pool.profile.name!r}: denying duplicate connectors {sorted(duplicates)} and restarting")
+                pool.release(slot, retire=True)
+                continue
+            pool.precedence_checked = True
+            pool.release(slot)
+            return
+
+    def _lookup(self, key: str, options: Options, profiles: Sequence[Profile], within: str | None) -> ServerEntry:
+        """Resolve in the snapshots of `profiles`. When the server is unusable only because a worker reported it
+        dead and that report's deny period is over, check again on a newly started worker first."""
+        mode = options.mode
+        view = self._view(mode, profiles)
+        try:
+            return view.resolve(key, within)
+        except RegistryError:
+            name = view.name_for(key)
+            if name is None:
+                raise
+            recheck = [p for p in profiles if (within is None or p.name == within)
+                       and self.negative.expired((str(p.path), mode), name)]
+            if not recheck:
+                raise
+        for profile in recheck:
+            pool_key: PoolKey = (str(profile.path), mode)
+            self._discover_one(profile, options, fresh=lambda k=pool_key: self.negative.expired(k, name))
+        return self._view(mode, profiles).resolve(key, within)
 
     def _resolve(self, key: str, options: Options) -> ServerEntry:
-        """The server entry for an alias, slug or name. A given profile is used as is; otherwise the default
-        profile answers when the server is connected there, and only then are the other profiles started."""
-        mode = options.mode
-        registry = self._registry(mode)
+        """The server entry for an alias, slug or name. A given profile is used alone; otherwise the default
+        profile answers when the server is connected there, and only then are the other discovered or configured
+        profiles started."""
         if options.profile is not None:
             profile = self._profile(options.profile)
             self._discover([profile], options, strict=True)
-            return registry.resolve(key, profile.name)
+            return self._lookup(key, options, [profile], profile.name)
+        profiles = list(self._profiles)
         default = self._default_profile()
         if default is not None:
             self._discover([default], options, strict=True)
             with contextlib.suppress(RegistryError):
-                return registry.resolve(key, default.name)
-        others = [p for p in self._profiles if default is None or p.path != default.path]
-        self._discover(others, options, strict=False)
+                return self._lookup(key, options, profiles, default.name)
+        self._discover([p for p in profiles if default is None or p.path != default.path], options, strict=False)
         try:
-            return registry.resolve(key)
+            return self._lookup(key, options, profiles, None)
         except RegistryError as exc:
             with self._lock:
-                broken = [f"profile {name!r} did not start: {err}" for (m, name), err in self._profile_errors.items() if m == mode]
+                names = {str(p.path): p.name for p in profiles}
+                broken = [f"profile {names[path]!r} did not start: {err}" for (path, m), err in self._profile_errors.items()
+                          if m == options.mode and path in names]
             if broken:
                 raise RegistryError(f"{exc}; {'; '.join(broken)}") from exc
             raise
@@ -835,24 +972,30 @@ class Hub:
             json.dumps(dict(c.input))  # a non-JSON input fails here, before anything runs
         self.config()
         out: list[Answer | ToolFailed | None] = [None] * len(calls)
-        routed: list[tuple[int, Pool, Call]] = []
+        routed: list[tuple[int, Profile, Call]] = []
         for index, c in enumerate(calls):
             try:
                 profile, real = self._route(c, options)
             except (RegistryError, ConfigError) as exc:
                 out[index] = ToolFailed(c, str(exc))
                 continue
-            routed.append((index, self._pool(profile, options), real))
-        groups: dict[PoolKey, tuple[Pool, list[tuple[int, Call, object, Future[Answer | ToolFailed] | None]]]] = {}
+            routed.append((index, profile, real))
+        with self._lock:
+            # One generation for the whole request: after a refresh, new requests never join or reuse its calls.
+            coalescer = self.coalescer
+            pools = {index: self._pool(profile, options) for index, profile, _ in routed}
+        type Item = tuple[int, Call, object, Future[Answer | ToolFailed] | None]
+        groups: dict[PoolKey, tuple[Pool, list[Item]]] = {}
         joined: list[tuple[int, Future[Answer | ToolFailed]]] = []
         led: list[tuple[object, Future[Answer | ToolFailed]]] = []
         try:
-            for index, pool, real in routed:
+            for index, _, real in routed:
+                pool = pools[index]
                 ckey: object = None
                 future: Future[Answer | ToolFailed] | None = None
                 if coalesce_ttl > 0:
                     ckey = (pool.key, real.server, real.tool, _canonical(real.input))
-                    claim = self.coalescer.claim(ckey, coalesce_ttl)
+                    claim = coalescer.claim(ckey, coalesce_ttl)
                     if claim.answer is not None:
                         out[index] = claim.answer
                         continue
@@ -865,19 +1008,19 @@ class Hub:
                 groups.setdefault(pool.key, (pool, []))[1].append((index, real, ckey, future))
             errors: list[BaseException] = []
 
-            def run(pool: Pool, items: list[tuple[int, Call, object, Future[Answer | ToolFailed] | None]]) -> None:
+            def run(pool: Pool, items: list[Item]) -> None:
                 try:
-                    answers = self._dispatch(pool, [real for _, real, _, _ in items])
+                    answers = self._dispatch(pool, [real for _, real, _, _ in items], options)
                 except BaseException as exc:
                     for _, _, ckey, future in items:
                         if future is not None:
-                            self.coalescer.settle(ckey, future, error=exc)
+                            coalescer.settle(ckey, future, error=exc)
                     errors.append(exc)
                     return
                 for (index, _, ckey, future), answer in zip(items, answers, strict=True):
                     out[index] = answer
                     if future is not None:
-                        self.coalescer.settle(ckey, future, answer)
+                        coalescer.settle(ckey, future, answer)
 
             batches = list(groups.values())
             if len(batches) == 1:
@@ -894,22 +1037,39 @@ class Hub:
                 except BaseException as exc:
                     errors.append(exc)
             if errors:
-                raise errors[0]
+                raise next((e for e in errors if isinstance(e, ModelWasCalled)), errors[0])
         finally:
             for ckey, future in led:
                 if not future.done():
-                    self.coalescer.settle(ckey, future, error=WorkerError("the leading call was abandoned"))
+                    coalescer.settle(ckey, future, error=WorkerError("the leading call was abandoned"))
         return [a for a in out if a is not None]
 
-    def _dispatch(self, pool: Pool, calls: Sequence[Call]) -> list[Answer | ToolFailed]:
-        slot = pool.acquire()
+    def _dispatch(self, pool: Pool, calls: Sequence[Call], options: Options) -> list[Answer | ToolFailed]:
+        for _ in range(3):
+            try:
+                slot = pool.acquire()
+                break
+            except PoolRetired:
+                pool = self._pool(pool.profile, options)  # a refresh replaced it: nothing ran yet
+        else:
+            raise WorkerError("the worker pool kept being refreshed")
         worker = slot.worker
         assert worker is not None
         try:
-            answers = worker.call_each(calls)
+            try:
+                answers = worker.call_each(calls)
+            except ModelWasCalled as exc:
+                pool.poison(exc)
+                raise
             with self._lock:
                 self.dispatched += len(calls)
-            self._record(pool.mode, pool.profile, worker.servers(), None, slot.deny)
+            try:
+                self._publish(pool, slot)
+            except ModelWasCalled as exc:
+                pool.poison(exc)
+                raise
+            except WorkerError as exc:
+                self._log(f"could not refresh tool specs after a call: {exc}")
             return answers
         finally:
             pool.release(slot)
@@ -917,20 +1077,19 @@ class Hub:
     # -- discovery API --
 
     def servers(self, options: Options) -> list[ServerEntry]:
-        """Every server of every profile (or of the given profile) in this mode."""
+        """Every server of every discovered or configured profile (or of the given profile) in this mode."""
         self._check_open()
         if options.profile is not None:
             profiles = [self._profile(options.profile)]
             self._discover(profiles, options, strict=True)
         else:
             # The default profile must start; another profile that fails only drops out of the list.
+            profiles = list(self._profiles)
             default = self._default_profile()
             if default is not None:
                 self._discover([default], options, strict=True)
-            profiles = list(self._profiles)
             self._discover(profiles, options, strict=False)
-        names = {p.name for p in profiles}
-        return [e for e in self._registry(options.mode).entries() if e.profile.name in names]
+        return self._view(options.mode, profiles).entries()
 
     def tools(self, key: str, options: Options) -> list[ToolSpec]:
         """Full tool schemas of one server, or of the enabled built-ins for `key == ""`."""
@@ -939,9 +1098,9 @@ class Hub:
             profile = self._profile(options.profile)
             self._discover([profile], options, strict=True)
             with self._lock:
-                return [s for s in self._specs.get((options.mode, profile.name), ()) if not s.server]
-        entry = self._resolve(key, options)
-        return list(entry.tools)
+                snap = self._snapshots.get((str(profile.path), options.mode))
+            return [s for s in (snap.specs if snap else ()) if not s.server]
+        return list(self._resolve(key, options).tools)
 
     def schema(self, key: str, tool: str, options: Options) -> ToolSpec:
         specs = self.tools(key, options)
@@ -963,10 +1122,13 @@ class Hub:
             pools = list(self._pools.values())
             retiring = list(self._retiring)
             config_error = str(self._config_error) if self._config_error else None
+            generation = self._generation
+            coalescer, negative = self.coalescer, self.negative
         return {
             "workers": self.worker_count(), "requests": self.requests, "dispatched": self.dispatched,
-            "uptime": round(time.monotonic() - self.started, 1), "profiles": [p.name for p in self._profiles],
-            "config_error": config_error, "coalesce": self.coalescer.stats(), "negative_cache": self.negative.rows(),
+            "generation": generation, "uptime": round(time.monotonic() - self.started, 1),
+            "profiles": [p.name for p in self._profiles], "config_error": config_error, "coalesce": coalescer.stats(),
+            "negative_cache": negative.rows(),
             "settings": {"max_workers": self.settings.max_workers, "burst_after": self.settings.burst_after,
                          "burst_idle": self.settings.burst_idle, "last_idle": self.settings.last_idle,
                          "negative_ttl": self.settings.negative_ttl},
@@ -974,22 +1136,23 @@ class Hub:
         }
 
     def refresh(self) -> dict[str, object]:
-        """Forget caches, the negative cache and discovery; reload the config and profiles; restart workers (idle
-        ones now, busy ones when their call ends), so new logins and servers are picked up."""
+        """Start a new generation: new pools, discovery, coalescer and negative cache; config and profiles reloaded.
+        Old workers close (idle ones now, busy ones when their call ends); their results reach only their callers."""
         with self._lock:
+            self._generation += 1
             old = list(self._pools.values())
             self._retiring.extend(old)
             self._pools.clear()
-            self._registries.clear()
-            self._specs.clear()
+            self._snapshots.clear()
             self._discovered.clear()
             self._profile_errors.clear()
-            self.negative.clear()
-            self.coalescer.clear()
+            self.negative = NegativeCache(self.settings.negative_ttl)
+            self.coalescer = Coalescer()
             self._load()
+            generation = self._generation
         for pool in old:
             pool.retire_all()
-        return {"retired_pools": len(old), "profiles": [p.name for p in self._profiles]}
+        return {"generation": generation, "retired_pools": len(old), "profiles": [p.name for p in self._profiles]}
 
     def _reap_loop(self) -> None:
         while not self._closed.wait(self.settings.tick):
@@ -1034,9 +1197,37 @@ def default_socket_path(env: Mapping[str, str] | None = None) -> Path:
     return cache_dir(env) / "daemon.sock"
 
 
+def socket_path(path: str | os.PathLike[str] | None = None) -> Path:
+    """An absolute socket path (relative paths are taken from the current folder now, before any daemon changes
+    folder), or the default one."""
+    return Path(path).expanduser().absolute() if path is not None else default_socket_path()
+
+
 def _check_path(path: Path) -> None:
     if len(os.fsencode(path)) > SUN_PATH_MAX:
         raise DaemonError(f"socket path {path} is longer than {SUN_PATH_MAX} bytes; set a shorter XDG_CACHE_HOME")
+
+
+def socket_dir(path: Path, *, create: bool) -> Path:
+    """The folder of a socket, checked. The application's own cache folder is made private (0700). Any other folder
+    is created 0700 when missing, but an existing one is never changed: it must be a folder this user owns that
+    nobody else can write to. With `create=False` a missing folder means no daemon."""
+    parent = path.parent
+    if parent.absolute() == cache_dir().absolute():
+        return private_dir(parent)
+    try:
+        info = parent.stat()
+    except FileNotFoundError:
+        if not create:
+            raise DaemonError(f"no claude-mcp-call daemon at {path}") from None
+        parent.mkdir(parents=True, mode=0o700)
+        return parent
+    if not stat.S_ISDIR(info.st_mode):
+        raise DaemonError(f"{parent} is not a folder")
+    if info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise DaemonError(f"{parent} must belong to you and be writable only by you (mode {oct(info.st_mode & 0o777)}, "
+                          f"owner {info.st_uid}); choose another socket folder")
+    return parent
 
 
 def daemon_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -1049,7 +1240,8 @@ def daemon_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
 
 def spawn_daemon(path: Path) -> None:
     """Start a detached daemon for `path` (double fork: it is never this process's child)."""
-    folder = private_dir(path.parent)
+    path = socket_path(path)
+    folder = socket_dir(path, create=True)
     log = path.with_suffix(".log")
     fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
@@ -1090,7 +1282,7 @@ class DaemonConnection:
     raises DaemonError, because it may have run; requests marked idempotent are sent again."""
 
     def __init__(self, path: Path | None = None, *, autostart: bool = True, start_timeout: float = 20.0):
-        self.path = Path(path) if path is not None else default_socket_path()
+        self.path = socket_path(path)
         self.autostart = autostart
         self.start_timeout = start_timeout
         self.daemon_pid: int | None = None
@@ -1104,7 +1296,7 @@ class DaemonConnection:
 
     def _open(self) -> socket.socket:
         _check_path(self.path)
-        private_dir(self.path.parent)
+        socket_dir(self.path, create=self.autostart)
         try:
             return _connect(self.path)
         except (FileNotFoundError, ConnectionRefusedError) as exc:
@@ -1206,10 +1398,11 @@ class DaemonConnection:
 
     def _roundtrip(self, sock: socket.socket, method: str, params: Mapping[str, object], timeout: float | None) -> object:
         rid = next(self._ids)
+        # Serialize first: an input that is not JSON fails here and leaves nothing pending.
+        line = json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": dict(params)}, separators=(",", ":")) + "\n"
         future: Future[object] = Future()
         with self._pending_lock:
             self._pending[rid] = (sock, future)
-        line = json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": dict(params)}, separators=(",", ":")) + "\n"
         try:
             with self._send_lock:
                 sock.sendall(line.encode())
@@ -1265,7 +1458,7 @@ def _wait_gone(path: Path, timeout: float) -> bool:
 
 def stop_daemon(path: Path | None = None, timeout: float = 15.0) -> bool:
     """Ask the daemon at `path` to shut down and wait until it is gone. False when none was running."""
-    target = Path(path) if path is not None else default_socket_path()
+    target = socket_path(path)
     try:
         sock = _connect(target)
     except OSError:
@@ -1325,7 +1518,7 @@ class DaemonServer:
 
     def __init__(self, path: Path | None = None, *, hub: Hub | None = None, idle_exit: float = IDLE_EXIT,
                  log: Callable[[str], None] | None = None):
-        self.path = Path(path) if path is not None else default_socket_path()
+        self.path = socket_path(path)
         self.idle_exit = idle_exit
         self._log = log or _stderr_log
         self.hub = hub or Hub(settings=PoolSettings.from_env(), log=self._log)
@@ -1340,7 +1533,7 @@ class DaemonServer:
     def bind(self) -> None:
         """Take the lock, clear a stale socket and listen. Raises DaemonRunning when another daemon owns it."""
         _check_path(self.path)
-        private_dir(self.path.parent)
+        socket_dir(self.path, create=True)
         pidfile = self.path.with_suffix(".pid")
         fd = os.open(pidfile, os.O_RDWR | os.O_CREAT, 0o600)
         try:
@@ -1518,7 +1711,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--socket", type=Path, default=None, help="socket path (default: $XDG_CACHE_HOME/claude-mcp-call/daemon.sock)")
     parser.add_argument("--detach", action="store_true", help="serve: fork into the background first")
     args = parser.parse_args(argv)
-    path: Path = args.socket or default_socket_path()
+    path = socket_path(args.socket)
     if args.command == "serve":
         if args.detach and os.fork() > 0:
             os._exit(0)

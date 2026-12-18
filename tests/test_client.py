@@ -80,6 +80,7 @@ def test_discovery(c: Client) -> None:
         c.schema("echo", "nope")
     entries = {e.slug: e for e in c.servers()}
     assert entries["echo"].status == "connected" and entries["echo"].profile.name == "default"
+    assert {"echo", "sleep"} <= {s.name for s in entries["echo"].tools}  # the same full entries in both modes
     assert entries["locked"].status == "needs-auth" and "claude mcp login locked" in (entries["locked"].diagnostic or "")
     assert {"echo-extra", "echo-claudeai", "slow"} <= set(entries)
     assert "mcp__echo__echo" not in entries["echo"].info.tool_names and "echo" in entries["echo"].info.tool_names
