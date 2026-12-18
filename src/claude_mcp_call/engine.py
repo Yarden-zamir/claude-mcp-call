@@ -1498,6 +1498,18 @@ class Worker:
             self._maybe_clear()
             return elapsed
 
+    def settle(self, names: Iterable[str]) -> list[ServerInfo]:
+        """Give still-connecting servers another bounded chance: one cheap local turn (Claude Code connects servers
+        after turns) when any of `names` is pending, then the usual settling up to `connect_timeout`."""
+        wanted = set(names)
+        with self._lock:
+            self._require_ready()
+            if any(self._infos().get(n, ServerInfo(n, "pending")).status == "pending" for n in wanted):
+                self._turn("warm")
+                self._maybe_clear()
+            self._settle(wanted)
+        return self.servers()
+
     def _require_ready(self) -> None:
         if self.state is not WorkerState.READY:
             raise WorkerError(f"worker is {self.state}; start a new Worker")

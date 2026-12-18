@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import shutil
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -15,7 +17,19 @@ import pytest
 
 from claude_mcp_call import Answer, Call, Client, DaemonError, ModelWasCalled, PoolSettings, ToolFailed, daemon, stop_daemon
 from claude_mcp_call.config import Profile
-from claude_mcp_call.daemon import Coalescer, Hub, Mode, NegativeCache, Options, Pool, _pid_alive, daemon_env
+from claude_mcp_call.daemon import (
+    Coalescer,
+    Hub,
+    Mode,
+    NegativeCache,
+    Options,
+    Pool,
+    Slot,
+    _locked,
+    _pid_alive,
+    daemon_env,
+    socket_dir,
+)
 from claude_mcp_call.engine import ServerInfo
 
 
@@ -94,7 +108,7 @@ def test_negative_cache_is_per_pool_and_keeps_diagnostic(tmp_path: Path) -> None
     neg = NegativeCache(0.2)
     pool = (str(tmp_path), Mode())
     other = (str(tmp_path), Mode(claude=("other-claude",)))
-    neg.note(pool, [ServerInfo("dead", "needs-auth"), ServerInfo("ok", "connected"), ServerInfo("bad", "failed")])
+    neg.note(pool, [ServerInfo("dead", "needs-auth"), ServerInfo("ok", "connected"), ServerInfo("bad", "failed")], time.monotonic())
     assert neg.denied(pool) == ("bad", "dead")
     assert neg.denied(other) == () and neg.known(other) == {}  # another configuration is unaffected
     assert not neg.expired(pool, "dead")
@@ -102,7 +116,7 @@ def test_negative_cache_is_per_pool_and_keeps_diagnostic(tmp_path: Path) -> None
     assert neg.denied(pool) == ()  # new workers try them again
     assert neg.expired(pool, "dead") and not neg.expired(pool, "ok")
     assert set(neg.known(pool)) == {"bad", "dead"}  # the last diagnostic stays
-    neg.note(pool, [ServerInfo("dead", "connected")])
+    neg.note(pool, [ServerInfo("dead", "connected")], time.monotonic())
     assert set(neg.known(pool)) == {"bad"}
 
 
@@ -543,7 +557,7 @@ def test_refresh_isolates_old_calls_caches_and_writes(fake_claude: tuple[str, ..
         assert hub.call_each(read, options, 30) == ['{"seconds": 1.5}'] and upstream() == 2
         # A retired pool's late write never lands in the new generation.
         snapshots = dict(hub._snapshots)
-        hub._record(old_pool, [ServerInfo("stale", "connected")], [], ())
+        hub._record(old_pool, Slot((), False), [ServerInfo("stale", "connected")])
         assert hub._snapshots == snapshots
     finally:
         hub.close()
@@ -640,3 +654,286 @@ def test_unserializable_input_leaves_nothing_pending(fake_claude: tuple[str, ...
                 c["echo"].echo(bad=object())
         assert c._conn is not None and c._conn._pending == {}
         assert c["echo"].echo(n=1) == '{"n": 1}'
+
+
+# --- review round 2 -------------------------------------------------------------------------------------
+
+
+def write_config(data: dict[str, object]) -> None:
+    path = Path(os.environ["XDG_CONFIG_HOME"]) / "claude-mcp-call" / "config.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+def test_negative_deadline_is_not_extended_by_routine_reports() -> None:
+    neg = NegativeCache(0.3)
+    pool = ("/p", Mode())
+    started = time.monotonic()
+    neg.note(pool, [ServerInfo("dead", "needs-auth")], started)
+    for _ in range(4):
+        time.sleep(0.1)
+        neg.note(pool, [ServerInfo("dead", "needs-auth")], started)  # the same old worker reports it again
+    assert neg.expired(pool, "dead")
+    neg.note(pool, [ServerInfo("dead", "needs-auth")], time.monotonic())  # a worker started after the period: a recheck
+    assert not neg.expired(pool, "dead") and neg.denied(pool) == ("dead",)
+
+
+def test_configured_external_default_is_routed_and_listed(fake_claude: tuple[str, ...], home: Path, tmp_path: Path) -> None:
+    external = tmp_path / "ext" / ".claude"
+    external.mkdir(parents=True)
+    (external / "fake.json").write_text(json.dumps({"extra": ["extonly"]}))
+    write_config({"default_profile": str(external)})
+    hub = Hub()
+    try:
+        assert hub.call_each([Call("echo", "whoami", {})], opts(fake_claude)) == [str(external.resolve())]
+        assert hub.call_each([Call("extonly", "hi", {})], opts(fake_claude)) == ["{}"]
+        listed = {(e.profile.path, e.name) for e in hub.servers(opts(fake_claude))}
+        assert (external.resolve(), "extonly") in listed and (external.resolve(), "echo") in listed
+    finally:
+        hub.close()
+
+
+def test_invalid_configured_default_never_falls_back(fake_claude: tuple[str, ...], home: Path) -> None:
+    write_config({"default_profile": "nope"})
+    hub = Hub()
+    try:
+        out = hub.call_each([Call("echo", "whoami", {})], opts(fake_claude))
+        assert isinstance(out[0], ToolFailed) and "unknown profile 'nope'" in out[0].reason
+        with pytest.raises(daemon.ConfigError, match="unknown profile 'nope'"):
+            hub.servers(opts(fake_claude))
+        assert hub.worker_count() == 0
+    finally:
+        hub.close()
+
+
+def test_poisoned_pool_serves_no_cache_join_or_snapshot(fake_claude: tuple[str, ...], home: Path,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_COST", "0.5")
+    monkeypatch.setenv("FAKE_BAD_FROM", "3")  # boot (1) and the cached read (2) are fine, turn 3 costs money
+    hub = Hub()
+    options = opts(fake_claude)
+    try:
+        assert hub.call_each([Call("echo", "echo", {"q": 1})], options, 60) == ['{"q": 1}']
+        with pytest.raises(ModelWasCalled):
+            hub.call_each([Call("echo", "echo", {"q": 2})], options)
+        depths = []
+        for _ in range(10):
+            with pytest.raises(ModelWasCalled) as caught:
+                hub.call_each([Call("echo", "echo", {"q": 1})], options, 60)  # the cached answer is not served
+            depths.append(len(traceback.extract_tb(caught.value.__traceback__)))
+        assert len(set(depths)) == 1  # a fresh exception each time: no growing traceback
+        with pytest.raises(ModelWasCalled):
+            hub.servers(options)
+        with pytest.raises(ModelWasCalled):
+            hub.schema("echo", "echo", options)
+        status = hub.status()
+        assert status["coalesce"]["hits"] == 0 and status["pools"][0]["poisoned"]  # ty: ignore[not-subscriptable]
+        assert hub.refresh()["generation"] == 1  # status and refresh still work
+    finally:
+        hub.close()
+
+
+def consistent(entries: list) -> list[str]:
+    """Servers whose published specs disagree with their own published tool list."""
+    return [e.name for e in entries if e.info.tools_known and {s.name for s in e.tools} != set(e.info.tool_names)]
+
+
+def test_each_publication_is_one_workers_complete_view(fake_claude: tuple[str, ...], home: Path, tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    collide = tmp_path / "collide"
+    monkeypatch.setenv("FAKE_COLLIDE_FILE", str(collide))  # workers started after this file exists see `hi` moved to echo
+    hub = Hub(settings=PoolSettings(burst_after=0.2))
+    options = opts(fake_claude)
+    try:
+        hub.call_each([Call("echo", "echo", {})], options)  # the warm worker: old view
+        collide.touch()
+        thread = threading.Thread(target=hub.call_each, args=([Call("echo", "sleep", {"seconds": 1.0})], options))
+        thread.start()
+        wait_until(lambda: any(w["busy"] for w in pool_workers(hub.status())))
+        hub.call_each([Call("echo", "echo", {})], options)  # a burst worker: new view, published with its own specs
+        assert consistent(hub.servers(options)) == []
+        assert "extra__hi" in {s.name for s in hub.tools("echo", options)}
+        thread.join()  # the warm worker publishes its unchanged old view: with its own old specs, never the burst's
+        assert consistent(hub.servers(options)) == []
+        assert "hi" in {s.name for s in hub.tools("echo-extra", options)}
+        assert len(pool_workers(hub.status())) == 2
+    finally:
+        hub.close()
+
+
+def test_recovery_outdates_older_workers(fake_claude: tuple[str, ...], home: Path, tmp_path: Path,
+                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    ok = tmp_path / "locked-ok"
+    monkeypatch.setenv("FAKE_LOCKED_OK_FILE", str(ok))
+    hub = Hub(settings=PoolSettings(negative_ttl=0.5, burst_after=0.2))
+    options = opts(fake_claude)
+    try:
+        assert isinstance(hub.call_each([Call("locked", "hi", {})], options)[0], ToolFailed)
+        ok.touch()
+        time.sleep(0.6)
+        assert hub.call_each([Call("locked", "hi", {})], options) == ["{}"]  # rechecked on a new worker
+        thread = threading.Thread(target=hub.call_each, args=([Call("echo", "sleep", {"seconds": 1.0})], options))
+        thread.start()
+        wait_until(lambda: any(w["busy"] for w in pool_workers(hub.status())))
+        # The recovered worker is busy; the old one (which saw `locked` dead) must not answer.
+        assert hub.call_each([Call("locked", "hi", {"again": 1})], options) == ['{"again": 1}']
+        thread.join()
+        assert hub.status()["negative_cache"] == []
+    finally:
+        hub.close()
+
+
+def test_retire_older_closes_busy_slots_on_release(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    closed: list[int] = []
+
+    class StubWorker:
+        count = 0
+
+        def __init__(self, **_: object) -> None:
+            StubWorker.count += 1
+            self.n = StubWorker.count
+            self.boot_seconds = 0.0
+
+        def start(self) -> StubWorker:
+            return self
+
+        def alive(self) -> bool:
+            return True
+
+        def close(self) -> None:
+            closed.append(self.n)
+
+    monkeypatch.setattr(daemon, "Worker", StubWorker)
+    pool = Pool(Profile("p", tmp_path, "config"), Mode(), Options(), settings=PoolSettings(burst_after=0.05), base_deny=(),
+                negative=NegativeCache(60), generation=0, log=lambda _: None)
+    old = pool.acquire()
+    time.sleep(0.01)
+    assert pool.retire_older(time.monotonic()) == []  # busy: closes on release
+    pool.release(old)
+    assert closed == [1]
+    fresh = pool.acquire()
+    assert fresh is not old and fresh.worker.n == 2  # ty: ignore[missing-attribute]
+
+
+def test_pending_server_gets_another_chance(fake_claude: tuple[str, ...], home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_PENDING_TURNS", "3")
+    hub = Hub()
+    options = Options.make(claude=fake_claude, timeout=20, connect_timeout=0.01)
+    try:
+        answers = [hub.call_each([Call("slow", "hi", {"n": i})], options)[0] for i in range(4)]
+        assert any(a == f'{{"n": {i}}}' for i, a in enumerate(answers)), answers
+        assert hub.dispatched >= 1
+        assert hub.call_each([Call("slow", "hi", {})], options) == ["{}"]
+    finally:
+        hub.close()
+
+
+def test_concurrent_cold_starts_leave_one_daemon_and_stop_confirms(fake_claude: tuple[str, ...], sock: Path) -> None:
+    clients = [client(fake_claude) for _ in range(10)]
+    pids: list[object] = []
+    barrier = threading.Barrier(10)
+
+    def start(c: Client) -> None:
+        barrier.wait()
+        pids.append(c.status()["pid"])
+
+    threads = [threading.Thread(target=start, args=(c,)) for c in clients]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    for c in clients:
+        c.close()
+    assert len(set(pids)) == 1
+    assert stop_daemon(sock) is True
+    time.sleep(2.0)  # a late contender would have bound by now
+    assert not sock.exists() and not _locked(sock.with_suffix(".pid"))
+    assert stop_daemon(sock) is False
+
+
+def test_stop_daemon_reports_an_unconfirmed_shutdown(sock: Path) -> None:
+    sock.parent.mkdir(parents=True, mode=0o700)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(sock))
+    listener.listen(8)
+    stop = threading.Event()
+
+    def serve() -> None:  # answers, but never goes away
+        listener.settimeout(0.1)
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except TimeoutError:
+                continue
+            with conn, contextlib.suppress(OSError):
+                conn.recv(1024)
+                conn.sendall(b'{"jsonrpc":"2.0","id":1,"result":{"stopping":true}}\n')
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    try:
+        with pytest.raises(DaemonError, match="did not confirm"):
+            stop_daemon(sock, timeout=0.5)
+    finally:
+        stop.set()
+        thread.join()
+        listener.close()
+        sock.unlink()
+
+
+def test_socket_folder_creation_race(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "new" / "d.sock"
+    original = Path.mkdir
+
+    def racing(self: Path, *args: object, **kwargs: object) -> None:
+        original(self, mode=0o700, parents=True, exist_ok=True)  # another client got there first
+        original(self, *args, **kwargs)  # ty: ignore[invalid-argument-type]
+
+    monkeypatch.setattr(Path, "mkdir", racing)
+    assert socket_dir(target, create=True) == target.parent
+    loose = tmp_path / "loose" / "d.sock"
+
+    def racing_loose(self: Path, *args: object, **kwargs: object) -> None:
+        original(self, mode=0o700, parents=True, exist_ok=True)
+        self.chmod(0o777)  # ...and made it writable by others
+        original(self, *args, **kwargs)  # ty: ignore[invalid-argument-type]
+
+    monkeypatch.setattr(Path, "mkdir", racing_loose)
+    with pytest.raises(DaemonError, match="writable only by you"):
+        socket_dir(loose, create=True)
+
+
+def test_close_racing_routing_and_dispatch_leaves_no_worker(fake_claude: tuple[str, ...], home: Path) -> None:
+    hub = Hub()
+    options = opts(fake_claude)
+    route = hub._route
+
+    def route_then_close(call: Call, options: Options) -> tuple[Profile, Call]:
+        result = route(call, options)
+        hub.close()  # the client closes between routing and pool selection
+        return result
+
+    hub._route = route_then_close
+    with pytest.raises(DaemonError, match="closed"):
+        hub.call_each([Call("echo", "echo", {})], options)
+    time.sleep(0.3)
+    assert hub.worker_count() == 0 and hub._pools == {}
+
+    hub = Hub()
+    errors: list[BaseException] = []
+
+    def slow() -> None:
+        try:
+            hub.call_each([Call("echo", "sleep", {"seconds": 2})], options)
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=slow)
+    thread.start()
+    wait_until(lambda: any(w["busy"] for w in pool_workers(hub.status())))
+    hub.close()
+    thread.join(timeout=20)
+    assert not thread.is_alive() and hub.worker_count() == 0  # the call ended (finished or failed); no worker is left
+    with pytest.raises(DaemonError, match="closed"):
+        hub.call_each([Call("echo", "echo", {})], options)
+    assert hub.worker_count() == 0

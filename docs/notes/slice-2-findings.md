@@ -21,9 +21,10 @@ Temporary `XDG_CACHE_HOME`, default profile, real Claude Code, Slack plugin `sla
   deny. Timeouts are not part of the key: the client that creates a pool sets them.
 - **Burst** starts at most one booting worker at a time, and never counts boot time as "busy": waiters for the
   first worker never trigger bursts.
-- **Negative cache** keys by (profile, cwd, server). Dead servers are denied in every later spawn for the TTL;
-  the last diagnostic stays (also after the TTL) until a worker sees the server again or `refresh` runs, so a
-  worker that denied the server never turns "needs login" into "unknown server".
+- **Negative cache** keys by pool (resolved profile folder and the full mode: chrome, cwd, built-ins, deny, MCP
+  configs and `claude` command) and server name. Dead servers are denied in every later spawn of that pool for
+  the TTL; the last diagnostic stays (also after the TTL) until a worker sees the server again or `refresh` runs,
+  so a worker that denied the server never turns "needs login" into "unknown server".
 - **Duplicate connectors:** after a profile's first discovery, connectors that duplicate an enabled plugin are
   added to the pool's deny list once and the worker restarts, so the plugin is offered. The pool's deny list
   only grows until `refresh`, so it never flip-flops.
@@ -54,6 +55,27 @@ Temporary `XDG_CACHE_HOME`, default profile, real Claude Code, Slack plugin `sla
 - Socket paths are made absolute up front; only the application's own cache folder is chmodded, any other existing
   folder is validated only. Requests are serialized before a future is registered.
 - `servers()` returns entries with tool specs in both modes.
+
+## Review round 2 changes
+
+- Unpinned routing and listing include the configured `default_profile` even when it is a folder outside the
+  discovered ones (under a unique name when its name clashes). A configured default that does not resolve is an
+  error, never a fallback to another profile.
+- A poisoned pool is checked before discovery snapshots, cached answers and in-flight joins are served; `status`
+  and `refresh` still work. Every raise builds a new `ModelWasCalled` from the stored evidence.
+- Each worker keeps its own specs; a publication is always one worker's servers with that worker's specs.
+- A dead report starts a deny period only when it is new, or comes from a worker started after the period ended
+  (a recheck). Routine calls on older workers no longer extend it.
+- When a recheck finds a server back on a new worker, every older worker of the pool is outdated (idle ones close
+  now, busy ones on release) and their late reports are dropped.
+- A server still connecting (`pending`) gets another bounded chance on a worker (`Worker.settle`: one local turn,
+  then the usual settling) before the route is rejected.
+- Daemon starts are serialized by a `daemon.sock.start` lock: the socket is checked again under it, and the
+  launcher waits until the new daemon listens (or finds another one) before the lock is released, so no stray
+  daemon starts later. `stop_daemon` returns True only when the socket, the lock and the process are all gone,
+  and raises `DaemonError` when that cannot be confirmed.
+- Concurrent creation of a custom socket folder is allowed; the resulting folder is checked.
+- A closed hub creates no pool, so no worker can start after `close()`.
 
 ## For Slice 3 / 4
 

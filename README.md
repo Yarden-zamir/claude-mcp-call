@@ -36,7 +36,8 @@ with Client() as c:                                   # talks to the shared daem
   connected there; otherwise the other profiles start and the one where it is connected answers. Pass
   `Client(profile="work")` (a name or a `CLAUDE_CONFIG_DIR` path) to pin one. Ambiguity and `needs-auth` raise
   with the exact fix. Profiles are told apart by folder, and a client without a profile only routes among the
-  discovered and configured profiles, never to a folder another client pinned.
+  discovered and configured profiles (including a `default_profile` folder from the config), never to a folder
+  another client pinned. A `default_profile` that does not resolve is an error.
 - `call_many` / `call_each` run their calls in parallel in one turn. Separate calls (other threads, processes or
   clients) never wait for each other's turn: a slow call never delays a fast one.
 - `coalesce_ttl=3` (per client, or per call: `srv.run(tool, coalesce_ttl=3, **input)`) lets identical calls share
@@ -66,7 +67,8 @@ was in flight raises `DaemonError`, because it may have run).
   still running finish on the old workers and answer only their own callers.
 - `Client(socket_path=...)` may name another socket (relative paths are taken from the current folder). An existing
   folder there is never changed: it must belong to you and be writable only by you.
-- `python -m claude_mcp_call.daemon status|stop|refresh` inspects or controls it. It runs with the environment
+- `python -m claude_mcp_call.daemon status|stop|refresh` inspects or controls it (`stop` waits until the daemon
+  is confirmed gone). It runs with the environment
   of the process that started it, minus nested Claude Code session variables and `CLAUDE_CONFIG_DIR`.
 - Only your user can reach the socket. Any client on it can start workers with any `claude` command, as you.
 

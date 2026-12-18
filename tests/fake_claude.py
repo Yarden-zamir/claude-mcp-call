@@ -19,7 +19,8 @@ turns. FAKE_HELPER_PIDFILE starts a helper that inherits stdout/stderr and write
 Like Claude Code, servers named in the `--settings` file's `deniedMcpServers` are left out. A profile folder's
 `fake.json` (`{"extra": ["name"]}`) adds connected servers with one tool `hi` to that profile only; its `cost`
 and `bad_from` override FAKE_COST and FAKE_BAD_FROM for that profile. `locked` is connected with tool `hi` when
-the command line has `--fake-locked-ok` or the file FAKE_LOCKED_OK_FILE exists at start. `echo/sleep`
+the command line has `--fake-locked-ok` or the file FAKE_LOCKED_OK_FILE exists at start. A process started while
+the file FAKE_COLLIDE_FILE exists is collided (as FAKE_COLLIDE_FROM) from its first turn. `echo/sleep`
 waits `seconds`; `echo/whoami` answers the profile folder (or `default`).
 """
 
@@ -124,6 +125,8 @@ class Fake:
             self.extra += list(knobs.get("extra", []))
             COST = str(knobs.get("cost", COST))
             BAD_FROM = int(knobs.get("bad_from", BAD_FROM))
+        collide_file = os.environ.get("FAKE_COLLIDE_FILE")
+        self.collide_at_start = bool(collide_file and Path(collide_file).exists())
         ok_file = os.environ.get("FAKE_LOCKED_OK_FILE")
         self.locked_ok = "--fake-locked-ok" in argv or bool(ok_file and Path(ok_file).exists())
         args = iter(argv)
@@ -158,7 +161,7 @@ class Fake:
         return self.turn >= PENDING_TURNS if for_status and STATUS_AHEAD else self.turn > PENDING_TURNS
 
     def collided(self) -> bool:
-        return bool(COLLIDE_FROM) and self.turn >= COLLIDE_FROM
+        return self.collide_at_start or (bool(COLLIDE_FROM) and self.turn >= COLLIDE_FROM)
 
     def statuses(self) -> list[dict]:
         return [s for s in self._statuses() if s["name"] not in self.denied]
