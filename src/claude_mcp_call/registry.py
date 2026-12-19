@@ -181,10 +181,13 @@ class Registry:
             key=lambda e: (e.slug, e.profile.name),
         )
 
-    def _name_for(self, key: str) -> str | None:
+    def _name_for(self, key: str, exact: bool = False) -> str | None:
         """Explicit alias, then advertised slug, then exact name -> server name. Slugs win over exact names so
-        every slug that `slugs()` advertises resolves back to its own server; an alias target is a name or slug."""
+        every slug that `slugs()` advertises resolves back to its own server; an alias target is a name or slug.
+        `exact` accepts only an exact server name: a caller that authorized one server is never rerouted."""
         names = {i.name for _, i in self._servers.values()}
+        if exact:
+            return key if key in names else None
         by_slug = {slug: name for name, slug in self.slugs().items()}
         if key in self.config.aliases:
             target = self.config.aliases[key]
@@ -193,14 +196,14 @@ class Registry:
             return by_slug[key]
         return key if key in names else None
 
-    def name_for(self, key: str) -> str | None:
-        """The server name an alias, slug or name stands for, or None."""
-        return self._name_for(key)
+    def name_for(self, key: str, exact: bool = False) -> str | None:
+        """The server name an alias, slug or name stands for (with `exact`, only an exact name), or None."""
+        return self._name_for(key, exact)
 
-    def resolve(self, key: str, profile: str | None = None) -> ServerEntry:
-        """The entry for an alias, slug or name. Routes to the profile where it is connected; raises
-        RegistryError with the fix when it is ambiguous, unknown, or cannot answer."""
-        name = self._name_for(key)
+    def resolve(self, key: str, profile: str | None = None, exact: bool = False) -> ServerEntry:
+        """The entry for an alias, slug or name (with `exact`, only an exact name). Routes to the profile where it
+        is connected; raises RegistryError with the fix when it is ambiguous, unknown, or cannot answer."""
+        name = self._name_for(key, exact)
         if name is None:
             known = ", ".join(sorted(set(self.slugs().values()) | set(self.config.aliases))) or "none"
             raise RegistryError(f"unknown server {key!r} (servers: {known})")

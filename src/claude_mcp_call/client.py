@@ -99,32 +99,35 @@ class Client:
     def _ttl(self, coalesce_ttl: float | None) -> float:
         return self.coalesce_ttl if coalesce_ttl is None else float(coalesce_ttl)
 
-    def call_each(self, calls: Sequence[Call], *, coalesce_ttl: float | None = None) -> list[Answer | ToolFailed]:
-        """Run `calls` in parallel (one turn per profile). A failed call gives a ToolFailed in its place."""
+    def call_each(self, calls: Sequence[Call], *, coalesce_ttl: float | None = None, exact: bool = False) -> list[Answer | ToolFailed]:
+        """Run `calls` in parallel (one turn per profile). A failed call gives a ToolFailed in its place. With
+        `exact`, each server (and a resource tool's `server` input) must be an exact server name, never an alias or
+        slug, so a call authorized for one server cannot be rerouted to another."""
         calls = [Call(c.server, c.tool, dict(c.input)) for c in calls]
         if not calls:
             return []
         ttl = self._ttl(coalesce_ttl)
         if self._hub is not None:
-            return self._hub.call_each(calls, self.options, ttl)
+            return self._hub.call_each(calls, self.options, ttl, exact=exact)
         assert self._conn is not None
         result = self._conn.request("call_each", {"calls": [encode_call(c) for c in calls], "options": self.options.to_json(),
-                                                  "coalesce_ttl": ttl})
+                                                  "coalesce_ttl": ttl, "exact": exact})
         if not isinstance(result, list):
             raise TypeError("daemon returned a malformed call_each result")
         return [decode_outcome(item) for item in result]
 
-    def call_many(self, calls: Sequence[Call], *, coalesce_ttl: float | None = None) -> list[Answer]:
+    def call_many(self, calls: Sequence[Call], *, coalesce_ttl: float | None = None, exact: bool = False) -> list[Answer]:
         """Run `calls` in parallel. Raises the first ToolFailed."""
         out: list[Answer] = []
-        for answer in self.call_each(calls, coalesce_ttl=coalesce_ttl):
+        for answer in self.call_each(calls, coalesce_ttl=coalesce_ttl, exact=exact):
             if isinstance(answer, ToolFailed):
                 raise answer
             out.append(answer)
         return out
 
-    def call(self, server: str, tool: str, input: ToolInput | None = None, *, coalesce_ttl: float | None = None) -> Answer:
-        return self.call_many([Call(server, tool, dict(input or {}))], coalesce_ttl=coalesce_ttl)[0]
+    def call(self, server: str, tool: str, input: ToolInput | None = None, *, coalesce_ttl: float | None = None,
+             exact: bool = False) -> Answer:
+        return self.call_many([Call(server, tool, dict(input or {}))], coalesce_ttl=coalesce_ttl, exact=exact)[0]
 
     def builtin(self, tool: str, input: ToolInput | None = None, *, coalesce_ttl: float | None = None) -> Answer:
         """A Claude Code built-in (enabled with `builtin_tools`, or the MCP resource tools)."""
@@ -144,6 +147,13 @@ class Client:
         assert self._conn is not None
         result = self._conn.request("servers", {"options": self.options.to_json()}, idempotent=True)
         return [decode_entry(item) for item in result] if isinstance(result, list) else []
+
+    def resolve(self, server: str) -> ServerEntry:
+        """The server an alias, slug or name routes to now: its exact name, profile, status and tool schemas."""
+        if self._hub is not None:
+            return self._hub.resolve(server, self.options)
+        assert self._conn is not None
+        return decode_entry(self._conn.request("resolve", {"server": server, "options": self.options.to_json()}, idempotent=True))
 
     def tools(self, server: str) -> list[ToolSpec]:
         """Full input schemas of one server's tools (`""`: the enabled built-ins)."""

@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from claude_mcp_call import ReadOnlyPolicy, load_config
-from claude_mcp_call.policy import words
+from claude_mcp_call.policy import server_prefixes, words
 
 POLICY = ReadOnlyPolicy()
 
@@ -20,16 +20,28 @@ WRITES = [
     "new_page", "write_file", "set_status", "get_and_delete", "list_then_close", "typeText",
 ]
 READS = [
-    "slack_read_channel", "slack_read_thread", "slack_search_public", "slack_search_channels", "slack_get_reactions",
-    "slack_list_user_channels", "slack_read_user_profile", "get_me", "outlook_email_search", "searchJiraIssuesUsingJql",
-    "getAccessibleAtlassianResources", "lookupJiraAccountId", "fetch", "query_prometheus", "describe_table",
-    "inspect_image", "check_datasources_health", "show_config", "view_page", "diff_tempo_traces", "analyze_loki_labels",
-    "suggest_loki_alloy_label_config", "validate_provisioning_file", "count_rows", "tabs_context_mcp",
-    "list_connected_browsers", "get_page_text", "read_page", "read_console_messages", "read_network_requests", "find",
-    "ListMcpResourcesTool", "ReadMcpResourceTool", "whoami", "ping", "status", "health", "list_posts", "get_settings",
-    "get_comments", "list_types", "get_closed_issues",
+    "get_me", "searchJiraIssuesUsingJql", "getAccessibleAtlassianResources", "lookupJiraAccountId", "fetch",
+    "query_prometheus", "describe_table", "inspect_image", "check_datasources_health", "show_config", "view_page",
+    "diff_tempo_traces", "analyze_loki_labels", "suggest_loki_alloy_label_config", "validate_provisioning_file",
+    "count_rows", "tabs_context_mcp", "list_connected_browsers", "get_page_text", "read_page", "read_console_messages",
+    "read_network_requests", "find", "ListMcpResourcesTool", "ReadMcpResourceTool", "whoami", "ping", "status",
+    "health", "list_posts", "get_settings", "get_comments", "list_types", "get_closed_issues", "list",
 ]
-UNKNOWN = ["echo", "gif_creator", "browser_batch", "switch_browser", "select_browser", "hi", "do_thing", "x", ""]
+# Vendor-prefixed names are reads only after a prefix that names their own server.
+SERVER_READS = [
+    ("slack_read_channel", ["slack", "plugin:slack:slack"]), ("slack_search_public", ["slack"]),
+    ("slack_get_reactions", ["plugin:slack:slack"]), ("slack_list_user_channels", ["chat", "plugin:slack:slack"]),
+    ("microsoft_365_get_me", ["claude.ai Microsoft 365"]), ("example_docs_read_page", ["example-docs"]),
+    ("chrome_read_page", ["claude-in-chrome"]), ("chat_status", ["chat"]),
+]
+UNKNOWN = ["echo", "gif_creator", "browser_batch", "switch_browser", "select_browser", "hi", "do_thing", "x", "",
+           "mark_as_read", "change_status", "clear_list", "slack_read_channel", "outlook_email_search", "status_change",
+           "whoami_now", "archived_list", "my_get_thing", "health_check_reset"]
+UNKNOWN_WITH_SERVER = [
+    ("teams_list_channels", ["microsoft-365", "claude.ai Microsoft 365"]),  # `teams` does not name the server
+    ("slack_read_channel", ["chat"]), ("chat_mark_as_read", ["chat"]), ("chat", ["chat"]),
+    ("chat_chat_read", ["chat"]),
+]
 
 
 @pytest.mark.parametrize("tool", WRITES)
@@ -44,10 +56,27 @@ def test_read_words_are_allowed(tool: str) -> None:
     assert verdict and verdict.reason.startswith("allowed"), (tool, verdict)
 
 
+@pytest.mark.parametrize(("tool", "servers"), SERVER_READS)
+def test_read_prefix_after_own_server_prefix(tool: str, servers: list[str]) -> None:
+    verdict = POLICY.classify(tool, servers)
+    assert verdict and verdict.reason.startswith("allowed"), (tool, verdict)
+
+
 @pytest.mark.parametrize("tool", UNKNOWN)
 def test_unknown_tools_fail_closed(tool: str) -> None:
     verdict = POLICY.classify(tool)
-    assert not verdict and "fails closed" in verdict.reason
+    assert not verdict and "fails closed" in verdict.reason, (tool, verdict)
+
+
+@pytest.mark.parametrize(("tool", "servers"), UNKNOWN_WITH_SERVER)
+def test_unknown_tools_with_server_fail_closed(tool: str, servers: list[str]) -> None:
+    assert not POLICY.classify(tool, servers)
+
+
+def test_server_prefixes() -> None:
+    assert server_prefixes(["plugin:a:b", "claude.ai Example Docs", "claude-in-chrome", "x-y"]) == {
+        ("plugin", "a", "b"), ("a",), ("b",), ("claude", "ai", "example", "docs"), ("example", "docs"),
+        ("claude", "in", "chrome"), ("chrome",), ("x", "y")}
 
 
 def test_words() -> None:
@@ -57,7 +86,8 @@ def test_words() -> None:
     assert words("getHTTPStatus-v2.x") == ("get", "http", "status", "v2", "x")
     # Multi-word vocabulary matches as a sequence only.
     assert not POLICY.classify("form_input")
-    assert POLICY.classify("input_form_get")  # `form_input` does not occur in order; `get` permits it
+    assert not POLICY.classify("get_form_input")
+    assert POLICY.classify("get_input_form")  # `form_input` does not occur in order
 
 
 def test_disabled_policy_allows_everything() -> None:
@@ -72,8 +102,8 @@ def test_config_overrides_win_and_deny_beats_allow() -> None:
     assert policy.classify("render_preview")  # unknown, permitted by a glob
     assert policy.classify("slack_send_message_draft")  # a write word, explicitly permitted
     assert not policy.classify("slack_send_message")
-    assert not policy.classify("slack_read_channel")  # a read word, explicitly blocked
-    assert policy.classify("slack_read_channel").reason == "blocked by config read_only.deny 'slack_read_*'"
+    assert not policy.classify("slack_read_channel", ["slack"])  # a read, explicitly blocked
+    assert policy.classify("slack_read_channel", ["slack"]).reason == "blocked by config read_only.deny 'slack_read_*'"
     assert not policy.classify("render_preview_secret")  # both match: deny wins
     # `<server>/<tool>` globs match the key used or the full server name only.
     assert policy.classify("publish_page", ["docs", "claude.ai Docs"])

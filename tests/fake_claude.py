@@ -1,7 +1,7 @@
 """A stand-in for `claude -p` that speaks the stream-json protocol against ANTHROPIC_BASE_URL (loopback only).
 
 MCP servers it pretends to have:
-- `echo` (connected): echo, image, lossless, big, outside, fail, empty, drop, turnfail
+- `echo` (connected): echo, image, lossless, big, outside, fail, empty, drop, turnfail, whoami, mark_as_read
 - `locked` (needs-auth)
 - `slow` (pending for FAKE_PENDING_TURNS turns, then connected with tool `hi`)
 - `claude.ai Echo` (claudeai connector, connected): echo
@@ -57,7 +57,7 @@ CLEAR_RETAIN = os.environ.get("FAKE_CLEAR_RETAIN") == "1"  # /clear keeps the la
 EXEC_LOG = os.environ.get("FAKE_EXEC_LOG")
 TRAP_HELPER_PIDFILE = os.environ.get("FAKE_TRAP_HELPER_PIDFILE")
 ECHO_TOOLS = ("echo", "image", "lossless", "big", "bigmcp", "outside", "forge", "fail", "empty", "drop", "turnfail", "sleep",
-              "whoami")
+              "whoami", "mark_as_read")
 TMP = Path(tempfile.gettempdir())
 SCHEMA = {"type": "object", "properties": {"text": {"type": "string"}}}
 
@@ -273,6 +273,8 @@ class Fake:
                 return {"content": json.dumps(tool_input, sort_keys=True)}
             case "whoami":
                 return {"content": os.environ.get("CLAUDE_CONFIG_DIR") or "default"}
+            case "mark_as_read":
+                return {"content": "marked"}
             case "empty":
                 return {"content": f"({name} completed with no output)"}
             case "drop":
@@ -345,6 +347,11 @@ class Fake:
 
 def main() -> None:
     argv = sys.argv[1:]
+    if argv == ["--version"]:
+        print("0.0-fake (Claude Code)")
+        if os.environ.get("FAKE_VERSION_FAIL") == "1":
+            sys.exit(4)
+        return
     if "--input-format" not in argv:
         # One-shot prompt mode (the trap check): send one model request and stop.
         if TRAP_HELPER_PIDFILE:

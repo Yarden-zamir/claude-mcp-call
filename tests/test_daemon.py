@@ -147,7 +147,8 @@ def test_options_normalize_paths_and_roundtrip(tmp_path: Path, monkeypatch: pyte
 
 def test_daemon_env_scrubs_nested_session() -> None:
     env = daemon_env({"PATH": "/bin", "CLAUDECODE": "1", "CLAUDE_CONFIG_DIR": "/x", "CLAUDE_CODE_ENTRYPOINT": "cli",
-                      "CLAUDE_CODE_SSE_PORT": "1", "ANTHROPIC_BASE_URL": "http://x", "ANTHROPIC_API_KEY": "k", "HOME": "/h"})
+                      "CLAUDE_CODE_SSE_PORT": "1", "ANTHROPIC_BASE_URL": "http://x", "ANTHROPIC_API_KEY": "k", "HOME": "/h",
+                      "CMCP_MCP_TOKEN": "proxy-bearer"})
     assert env == {"PATH": "/bin", "ANTHROPIC_API_KEY": "k", "HOME": "/h"}
 
 
@@ -920,8 +921,8 @@ def test_close_racing_routing_and_dispatch_leaves_no_worker(fake_claude: tuple[s
     options = opts(fake_claude)
     route = hub._route
 
-    def route_then_close(call: Call, options: Options) -> tuple[Profile, Call]:
-        result = route(call, options)
+    def route_then_close(call: Call, options: Options, exact: bool = False) -> tuple[Profile, Call]:
+        result = route(call, options, exact)
         hub.close()  # the client closes between routing and pool selection
         return result
 

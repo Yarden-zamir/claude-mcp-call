@@ -37,9 +37,9 @@ from typing import IO
 
 from .client import Client
 from .config import Config, ConfigError, discover_profiles, load_config, resolve_profile
-from .daemon import VERSION, DaemonConnection, DaemonError, default_socket_path, stop_daemon
-from .engine import RESOURCE_TOOLS, Answer, Call, ModelWasCalled, OfferChanged, ToolFailed, ToolSpec, WorkerError
-from .policy import ReadOnlyPolicy, Verdict
+from .daemon import VERSION, DaemonConnection, DaemonError, daemon_env, default_socket_path, stop_daemon
+from .engine import RESOURCE_TOOLS, Answer, Call, ModelWasCalled, OfferChanged, ToolFailed, ToolSpec, WorkerError, sanitize_name
+from .policy import ReadOnlyPolicy
 from .proxy import HttpProxy, Proxy, parse_bind, parse_resource_list, serve_stdio, warm
 from .registry import RegistryError, ServerEntry
 from .schema import coerce, describe_type, param_order, properties, required
@@ -319,48 +319,89 @@ def _summary(text: str, width: int = 90) -> str:
 # --- Calls --------------------------------------------------------------------------------------------------
 
 
-def _call(client: Client, server: str, tool: str, input: Mapping[str, object]) -> Answer:
+def _call(client: Client, call: Call) -> Answer:
+    """A call bound to its exact server name (and a resource tool's exact `server` input): an alias or slug that
+    changes meaning after authorization cannot reroute it. `OfferChanged` (nothing ran) is tried once more."""
     try:
-        return client.call(server, tool, input)
-    except OfferChanged:  # nothing ran: the offer moved between planning and dispatch
-        return client.call(server, tool, input)
+        return client.call(call.server, call.tool, call.input, exact=True)
+    except OfferChanged:
+        return client.call(call.server, call.tool, call.input, exact=True)
 
 
-def _spec(client: Client, server: str, tool: str) -> ToolSpec:
-    if server:
-        return client.schema(server, tool)
-    for spec in client.tools(""):
-        if spec.name == tool:
-            return spec
-    raise RegistryError(f"built-in tool {tool!r} is not offered (enable it with --builtin {tool})")
+class Resolver:
+    """Resolves server keys to exact server entries once per command (a batch shares one per key)."""
 
+    def __init__(self, client: Client):
+        self.client = client
+        self._entries: dict[str, ServerEntry] = {}
+        self._builtins: list[ToolSpec] | None = None
 
-def _verdict(ctx: Context, server: str, spec: ToolSpec) -> Verdict:
-    return ctx.policy().classify(spec.name, [server, spec.server] if server else [])
+    def entry(self, key: str) -> ServerEntry:
+        if key not in self._entries:
+            self._entries[key] = self.client.resolve(key)
+        return self._entries[key]
+
+    def target(self, key: str, tool: str) -> tuple[str, ToolSpec]:
+        """(exact server name, canonical spec) of `tool` on server `key`; key `""` is a built-in."""
+        if key:
+            entry = self.entry(key)
+            for spec in entry.tools:
+                if spec.name in (tool, sanitize_name(tool)):
+                    return entry.name, spec
+            names = ", ".join(s.name for s in entry.tools[:25]) or "none"
+            raise RegistryError(f"server {entry.name!r} has no tool {tool!r} (tools: {names})")
+        if self._builtins is None:
+            self._builtins = self.client.tools("")
+        for spec in self._builtins:
+            if spec.name == tool:
+                return "", spec
+        raise RegistryError(f"built-in tool {tool!r} is not offered (enable it with --builtin {tool})")
+
+    def authorize(self, policy: ReadOnlyPolicy, key: str, server: str, spec: ToolSpec, input: Mapping[str, object]) -> Call:
+        """The exact call to dispatch, after the read-only check on the canonical tool name, the key and the full
+        server name. A resource tool's `server` input is resolved and checked the same way."""
+        verdict = policy.classify(spec.name, [key, server] if server else [])
+        if not verdict:
+            raise ToolFailed(Call(key, spec.name, dict(input)), f"{spec.name} is blocked by --read-only ({verdict.reason})")
+        target = input.get("server")
+        if not server and spec.name in RESOURCE_TOOLS and isinstance(target, str) and target:
+            entry = self.entry(target)
+            verdict = policy.classify(spec.name, [target, entry.name])
+            if not verdict:
+                raise ToolFailed(Call("", spec.name, dict(input)), f"{spec.name} on {target} is blocked by --read-only ({verdict.reason})")
+            input = {**input, "server": entry.name}
+        return Call(server, spec.name, dict(input))
 
 
 def run_call(ctx: Context, server: str, tool: str, tokens: Sequence[str]) -> int:
     meta: dict[str, object] = {"server": server, "tool": tool}
     try:
-        client = ctx.client(builtin=() if server else (tool,))
-        spec = _spec(client, server, tool)
-        meta["server"] = spec.server or server
-        verdict = _verdict(ctx, server, spec)
-        if not verdict:
-            raise ToolFailed(Call(server, tool, {}), f"{tool} is blocked by --read-only ({verdict.reason})")
+        resolver = Resolver(ctx.client(builtin=() if server else (tool,)))
+        name, spec = resolver.target(server, tool)
+        meta["server"] = name or server
+        policy = ctx.policy()
+        resolver.authorize(policy, server, name, spec, {})  # refuse a blocked tool before reading its input
         input = parse_tool_args(tokens, spec.input_schema, ctx.stdin)
         missing = missing_required(spec.input_schema, input)
         if missing:
             hint = f"cmcp help {server} {tool}" if server else f"cmcp help builtin {tool}"
             raise UsageError(f"missing required parameter(s): {', '.join(missing)} (see `{hint}`)")
+        call = resolver.authorize(policy, server, name, spec, input)
         started = time.monotonic()
-        answer = _call(client, server, tool, input)
+        answer = _call(resolver.client, call)
         meta["seconds"] = round(time.monotonic() - started, 3)
     except UsageError:
         raise
     except FAILURES as exc:
         return render_failure(ctx, exc, meta)
     return render_answer(ctx, answer, meta)
+
+
+def _resource_call(ctx: Context, tool: str, key: str | None, input: Mapping[str, object]) -> Call:
+    """A resource tool call for server `key` (None: every server), resolved and checked like a tool call."""
+    resolver = Resolver(ctx.client())
+    _, spec = resolver.target("", tool)
+    return resolver.authorize(ctx.policy(), "", "", spec, {**input, **({"server": key} if key else {})})
 
 
 # --- Commands -------------------------------------------------------------------------------------------------
@@ -447,8 +488,8 @@ def cmd_help(ctx: Context, ns: argparse.Namespace) -> int:
         ctx.print(overview())
         return EXIT_OK if not ns.server else EXIT_USAGE
     server = "" if ns.server == "builtin" else ns.server
-    spec = _spec(ctx.client(builtin=() if server else (ns.tool,)), server, ns.tool)
-    verdict = ctx.policy(enabled=True).classify(spec.name, [server, spec.server] if server else [])
+    full, spec = Resolver(ctx.client(builtin=() if server else (ns.tool,))).target(server, ns.tool)
+    verdict = ctx.policy(enabled=True).classify(spec.name, [server, full] if server else [])
     schema = spec.input_schema
     if ctx.json:
         ctx.emit_json({"name": spec.name, "server": spec.server, "wire_name": spec.wire_name, "description": spec.description,
@@ -490,7 +531,23 @@ def _resources_args(p: argparse.ArgumentParser) -> None:
 @command("resources", "MCP resources of one server or of all", _resources_args)
 def cmd_resources(ctx: Context, ns: argparse.Namespace) -> int:
     client = ctx.client()
-    answer = client[ns.server].resources() if ns.server else client.list_resources()
+    if ns.server or not ctx.policy().enabled:
+        answer = _call(client, _resource_call(ctx, "ListMcpResourcesTool", ns.server, {}))
+    else:
+        # Read-only: list server by server, so a server whose resource listing is denied stays out.
+        merged: list[object] = []
+        for key in dict.fromkeys(e.slug for e in client.servers() if e.status == "connected"):
+            try:
+                call = _resource_call(ctx, "ListMcpResourcesTool", key, {})
+            except ToolFailed as exc:
+                ctx.note(f"skipped: {exc.reason}")
+                continue
+            try:
+                part = json.loads(_call(client, call))
+            except ValueError:
+                continue
+            merged.extend(part if isinstance(part, list) else [])
+        answer = Answer(json.dumps(merged) if merged else "No resources found.")
     items = parse_resource_list(answer)
     if ctx.json:
         ctx.emit_json({"ok": True, "resources": items, "text": str(answer)})
@@ -520,7 +577,7 @@ def _resource_args(p: argparse.ArgumentParser) -> None:
 def cmd_resource(ctx: Context, ns: argparse.Namespace) -> int:
     meta = {"server": ns.server, "uri": ns.uri, "tool": "ReadMcpResourceTool"}
     try:
-        answer = ctx.client()[ns.server].read_resource(ns.uri)
+        answer = _call(ctx.client(), _resource_call(ctx, "ReadMcpResourceTool", ns.server, {"uri": ns.uri}))
     except FAILURES as exc:
         return render_failure(ctx, exc, meta)
     return render_answer(ctx, answer, meta)
@@ -576,23 +633,31 @@ def cmd_batch(ctx: Context, ns: argparse.Namespace) -> int:
     builtins = [c.tool for _, c, _, _ in parsed if c is not None and not c.server]
     client = ctx.client(builtin=builtins)
     policy = ctx.policy()
+    resolver = Resolver(client)
     runnable: list[tuple[int, Call]] = []
     results: dict[int, dict[str, object]] = {}
-    for i, call, rid, error in parsed:
+    for i, raw_call, rid, error in parsed:
         base: dict[str, object] = {"line": i + 1} | ({"id": rid} if rid is not None else {})
-        if call is None:
+        if raw_call is None:
             results[i] = {**base, "ok": False, "error": error, "type": "UsageError"}
             continue
-        verdict = policy.classify(call.tool, [call.server] if call.server else [])
-        if not verdict:
-            results[i] = {**base, "ok": False, "error": f"{call.tool} is blocked by --read-only ({verdict.reason})",
-                          "type": "ToolFailed"}
+        # The same resolution and read-only check as a direct call: canonical tool name, key and full server name.
+        try:
+            server, spec = resolver.target(raw_call.server, raw_call.tool)
+            call = resolver.authorize(policy, raw_call.server, server, spec, raw_call.input)
+        except FAILURES as exc:
+            reason = exc.reason if isinstance(exc, ToolFailed) else str(exc)
+            results[i] = {**base, "ok": False, "error": reason, "type": type(exc).__name__}
             continue
         results[i] = base
         runnable.append((i, call))
     if runnable:
         try:
-            outcomes: list[Answer | ToolFailed] = client.call_each([c for _, c in runnable])
+            outcomes: list[Answer | ToolFailed] = client.call_each([c for _, c in runnable], exact=True)
+            retry = [n for n, o in enumerate(outcomes) if isinstance(o, OfferChanged)]  # nothing ran: once more
+            if retry:
+                for n, outcome in zip(retry, client.call_each([runnable[n][1] for n in retry], exact=True), strict=True):
+                    outcomes[n] = outcome
         except FAILURES as exc:
             outcomes = [ToolFailed(c, f"{type(exc).__name__}: {exc}") for _, c in runnable]
         for (i, call), outcome in zip(runnable, outcomes, strict=True):
@@ -610,7 +675,7 @@ def cmd_batch(ctx: Context, ns: argparse.Namespace) -> int:
 
 
 def _mcp_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--only", action="append", default=[], metavar="SERVERS",
+    p.add_argument("--only", action="append", default=None, metavar="SERVERS",
                    help="comma-separated servers to expose (default: every connected server)")
     p.add_argument("--http", metavar="HOST:PORT", help="serve Streamable HTTP on a loopback address instead of stdio")
     p.add_argument("--token", metavar="TOKEN", default=os.environ.get("CMCP_MCP_TOKEN"),
@@ -619,7 +684,9 @@ def _mcp_args(p: argparse.ArgumentParser) -> None:
 
 @command("mcp", "serve the tools as a standard MCP server (stdio, or loopback HTTP)", _mcp_args)
 def cmd_mcp(ctx: Context, ns: argparse.Namespace) -> int:
-    only = [k.strip() for item in ns.only for k in item.split(",") if k.strip()]
+    only = None if ns.only is None else [k.strip() for item in ns.only for k in item.split(",") if k.strip()]
+    if only is not None and not only:  # an explicit filter that names nothing must never widen to every server
+        raise UsageError("--only names no server; give server keys (cmcp ls) or leave --only out")
     bind = parse_bind(ns.http) if ns.http else None  # refuse a non-loopback address before anything starts
     proxy = Proxy(ctx.client(), only=only, builtins=ctx.builtins(), policy=ctx.policy())
     warm(proxy)
@@ -731,11 +798,14 @@ def cmd_doctor(ctx: Context, ns: argparse.Namespace) -> int:
     found = shutil.which(claude[0])
     if found:
         try:
-            version = subprocess.run([*claude, "--version"], check=False, capture_output=True, text=True, timeout=20,
-                                     stdin=subprocess.DEVNULL).stdout.strip()
+            # The daemon's scrubbed environment: no nested-session variables, inherited profile or proxy token.
+            done = subprocess.run([*claude, "--version"], check=False, capture_output=True, text=True, timeout=20,
+                                  stdin=subprocess.DEVNULL, env=daemon_env())
+            ok = done.returncode == 0
+            detail = done.stdout.strip() if ok else f"`{claude[0]} --version` exited {done.returncode}: {done.stderr.strip()[:300]}"
         except (OSError, subprocess.TimeoutExpired) as exc:
-            version = f"(could not run: {exc})"
-        check("claude", True, f"{found} {version}".strip())
+            ok, detail = False, f"could not run `{claude[0]} --version`: {exc}"
+        check("claude", ok, f"{found} {detail}".strip())
     else:
         check("claude", False, f"{claude[0]!r} is not on PATH; install Claude Code and log in")
     config: Config | None = None
@@ -826,13 +896,11 @@ def run_verify(ctx: Context, rest: Sequence[str]) -> int:
     if len(rest) not in (0, 2, 3):
         raise UsageError("--verify takes nothing, or a server and a tool (and a JSON input)")
     probe = Call(rest[0], rest[1], _json_object(rest[2], "the probe input") if len(rest) == 3 else {}) if rest else None
-    config_dir = None
-    if ctx.args.profile:
-        config = ctx.config()
-        config_dir = resolve_profile(ctx.args.profile, discover_profiles(config), config).path
     try:
+        config = ctx.config()
+        config_dir = resolve_profile(ctx.args.profile, discover_profiles(config), config).path if ctx.args.profile else None
         verify(probe, config_dir=config_dir, deny=ctx.args.deny, connect_timeout=ctx.args.connect_timeout,
-               claude=claude_command(), say=ctx.print)
+               claude=claude_command(), say=ctx.print, config=config, policy=ctx.policy())
     except FAILURES as exc:
         ctx.note(f"FAILED: {exc}")
         return EXIT_FAIL

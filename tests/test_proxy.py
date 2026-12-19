@@ -17,40 +17,60 @@ from claude_mcp_call.proxy import PROTOCOL_VERSIONS, HttpProxy, Proxy, parse_bin
 from claude_mcp_call.registry import RegistryError, ServerEntry
 
 SCHEMA = {"type": "object", "properties": {"channel": {"type": "string"}}, "required": ["channel"]}
+CHAT, DOCS = "plugin:chat:chat", "claude.ai Docs"
 TOOLS = {
-    "chat": ["read_channel", "send_message", "search", "add_reaction", "mystery", "snapshot"],
-    "docs": ["get_page", "update_page", "search"],
+    CHAT: ["read_channel", "send_message", "search", "add_reaction", "mystery", "snapshot", "mark_as_read", "change_status",
+           "clear_list"],
+    DOCS: ["get_page", "update_page", "search"],
 }
-NAMES = {"chat": "plugin:chat:chat", "docs": "claude.ai Docs"}
+PROFILE = Profile("default", Path("/tmp/p"), "default")
 
 
 class StubBackend:
-    """A Client stand-in: two servers, a built-in, resources and an image tool."""
+    """A Client stand-in: two servers (keys `chat` and `docs`, changeable like a refreshed alias), a built-in,
+    resources and an image tool. It records every call with its `exact` flag and enforces exact names."""
 
     def __init__(self) -> None:
-        self.calls: list[tuple[str, str, dict[str, object]]] = []
+        self.calls: list[tuple[str, str, dict[str, object], bool]] = []
         self.offer_changes = 0
+        self.keys = {"chat": CHAT, "docs": DOCS}
+
+    def _name(self, key: str, exact: bool = False) -> str:
+        if exact or key in TOOLS:
+            if key not in TOOLS:
+                raise RegistryError(f"no server named exactly {key!r}")
+            return key
+        if key not in self.keys:
+            raise RegistryError(f"unknown server {key!r}")
+        return self.keys[key]
+
+    def _specs(self, name: str) -> list[ToolSpec]:
+        return [ToolSpec(name, t, f"mcp__x__{t}", f"{t} of {name}", SCHEMA, t == "read_channel") for t in TOOLS[name]]
 
     def servers(self) -> list[ServerEntry]:
-        profile = Profile("default", Path("/tmp/p"), "default")
-        out = [ServerEntry(profile, ServerInfo(NAMES[k], "connected"), k) for k in TOOLS]
-        out.append(ServerEntry(profile, ServerInfo("broken", "needs-auth"), "broken"))
+        out = [ServerEntry(PROFILE, ServerInfo(name, "connected"), key) for key, name in self.keys.items()]
+        out.append(ServerEntry(PROFILE, ServerInfo("broken", "needs-auth"), "broken"))
         return out
+
+    def resolve(self, server: str) -> ServerEntry:
+        name = self._name(server)
+        return ServerEntry(PROFILE, ServerInfo(name, "connected"), server, tuple(self._specs(name)))
 
     def tools(self, server: str) -> list[ToolSpec]:
         if server == "":
             return [ToolSpec("", n, n, f"built-in {n}", {"type": "object"}) for n in ("WebFetch", "ListMcpResourcesTool")]
-        if server not in TOOLS:
-            raise RegistryError(f"unknown server {server!r}")
-        return [ToolSpec(NAMES[server], t, f"mcp__{server}__{t}", f"{t} of {server}", SCHEMA, t == "read_channel")
-                for t in TOOLS[server]]
+        return self._specs(self._name(server))
 
     def call(self, server: str, tool: str, input: Mapping[str, object] | None = None, *,
-             coalesce_ttl: float | None = None) -> Answer:
+             coalesce_ttl: float | None = None, exact: bool = False) -> Answer:
         args = dict(input or {})
-        self.calls.append((server, tool, args))
+        self.calls.append((server, tool, args, exact))
+        if server:
+            server = self._name(server, exact)
+        if tool in ("ListMcpResourcesTool", "ReadMcpResourceTool"):
+            args["server"] = self._name(str(args["server"]), exact)
         if tool == "ListMcpResourcesTool":
-            if args["server"] == "chat":
+            if args["server"] == CHAT:
                 return Answer(json.dumps([{"uri": "chat://a", "name": "A", "mimeType": "text/plain", "server": "chat"},
                                           {"uri": "shared://x", "name": "X", "server": "chat"}]))
             return Answer(json.dumps([{"uri": "docs://b", "server": "docs"}, {"uri": "shared://x", "server": "docs"}]))
@@ -106,19 +126,20 @@ def test_initialize_ping_and_errors() -> None:
 def test_single_server_is_unprefixed_with_full_schemas() -> None:
     proxy = Proxy(StubBackend(), only=["chat"])
     tools = rpc(proxy, "tools/list")["result"]["tools"]
-    assert [t["name"] for t in tools] == TOOLS["chat"]
+    assert [t["name"] for t in tools] == TOOLS[CHAT]
     read = tools[0]
-    assert read["inputSchema"] == SCHEMA and read["description"] == "read_channel of chat"
+    assert read["inputSchema"] == SCHEMA and read["description"] == f"read_channel of {CHAT}"
     assert read["annotations"] == {"readOnlyHint": True} and "annotations" not in tools[1]
 
 
 def test_multiple_servers_and_builtins_are_prefixed() -> None:
     backend = StubBackend()
     proxy = Proxy(backend, only=["chat", "docs"])
-    assert names(proxy) == [*(f"chat__{t}" for t in TOOLS["chat"]), *(f"docs__{t}" for t in TOOLS["docs"])]
+    assert names(proxy) == [*(f"chat__{t}" for t in TOOLS[CHAT]), *(f"docs__{t}" for t in TOOLS[DOCS])]
     result = rpc(proxy, "tools/call", {"name": "docs__search", "arguments": {"q": 1}})["result"]
     assert result["isError"] is False
-    assert json.loads(result["content"][0]["text"]) == {"server": "docs", "tool": "search", "input": {"q": 1}}
+    assert json.loads(result["content"][0]["text"]) == {"server": DOCS, "tool": "search", "input": {"q": 1}}
+    assert backend.calls[-1] == (DOCS, "search", {"q": 1}, True)  # dispatched to the exact server name
     # Without --only: every connected server by slug; a built-in counts as one more source.
     everything = Proxy(backend, builtins=["WebFetch", "ListMcpResourcesTool"])
     listed = names(everything)
@@ -140,11 +161,13 @@ def test_unknown_server_is_skipped_and_logged() -> None:
 def test_read_only_lists_and_runs_only_permitted_tools() -> None:
     backend = StubBackend()
     proxy = Proxy(backend, only=["chat"], policy=ReadOnlyPolicy())
-    assert names(proxy) == ["read_channel", "search"]
+    assert names(proxy) == ["read_channel", "search"]  # mark_as_read, change_status, clear_list fail closed
+    for tool in ("mark_as_read", "change_status", "clear_list"):
+        assert "blocked by --read-only" in rpc(proxy, "tools/call", {"name": tool, "arguments": {}})["error"]["message"]
     error = rpc(proxy, "tools/call", {"name": "send_message", "arguments": {"channel": "c"}})["error"]
     assert error["code"] == -32602 and "blocked by --read-only" in error["message"]
     assert error["message"].startswith("unknown tool: send_message")
-    assert not any(c[1] == "send_message" for c in backend.calls)
+    assert not any(c[1] in ("send_message", "mark_as_read", "change_status", "clear_list") for c in backend.calls)
     # Config overrides apply in the proxy too.
     custom = Proxy(backend, only=["chat"], policy=ReadOnlyPolicy(allow=("chat/mystery",), deny=("search",)))
     assert names(custom) == ["read_channel", "mystery"]
@@ -177,7 +200,8 @@ def test_resources_route_to_their_server() -> None:
     assert resources == [{"uri": "chat://a", "name": "A", "mimeType": "text/plain"}, {"uri": "shared://x", "name": "X"},
                          {"uri": "docs://b", "name": "docs://b"}]
     text = rpc(proxy, "resources/read", {"uri": "shared://x"})["result"]
-    assert text == {"contents": [{"uri": "shared://x", "mimeType": "text/plain", "text": "body of chat"}]}
+    assert text == {"contents": [{"uri": "shared://x", "mimeType": "text/plain", "text": f"body of {CHAT}"}]}
+    assert backend.calls[-1] == ("", "ReadMcpResourceTool", {"server": CHAT, "uri": "shared://x"}, True)
     blob = rpc(Proxy(backend, only=["chat", "docs"]), "resources/read", {"uri": "docs://b"})["result"]  # lists first
     assert blob == {"contents": [{"uri": "docs://b", "mimeType": "application/octet-stream", "blob": "AAE="}]}
     assert rpc(proxy, "resources/read", {"uri": "nowhere://"})["error"]["code"] == -32002
@@ -198,7 +222,67 @@ def test_stdio_transport_runs_requests_concurrently_and_reports_parse_errors() -
     assert by_id[2]["result"]["isError"] is False
 
 
-@pytest.mark.parametrize("spec", ["0.0.0.0:8765", "[::]:8765", "192.168.1.10:8765", "example.com:80", ":8765", "10.0.0.1"])
+def test_dispatch_stays_bound_to_the_authorized_server() -> None:
+    """A key that is re-pointed after authorization (a refreshed alias) never reroutes a call: dispatch uses the
+    exact server name the tool was listed and authorized for, and the next list re-resolves and re-authorizes."""
+    backend = StubBackend()
+    backend.keys["short"] = CHAT
+    policy = ReadOnlyPolicy(deny=(f"{DOCS}/*",))
+    proxy = Proxy(backend, only=["short"], policy=policy)
+    assert names(proxy) == ["read_channel", "search"]
+    backend.keys["short"] = DOCS  # the alias now names a denied server
+    result = rpc(proxy, "tools/call", {"name": "search", "arguments": {"q": 1}})["result"]
+    assert json.loads(result["content"][0]["text"])["server"] == CHAT
+    assert backend.calls[-1] == (CHAT, "search", {"q": 1}, True)
+    assert not any(c[0] == DOCS for c in backend.calls)
+    assert names(proxy) == []  # re-resolved: every tool of the denied server is blocked
+    assert rpc(proxy, "tools/call", {"name": "search", "arguments": {}})["error"]["code"] == -32602
+    assert not any(c[0] == DOCS for c in backend.calls)
+    # A retry after OfferChanged goes to the same exact server.
+    backend.keys["short"] = CHAT
+    names(proxy)
+    backend.offer_changes = 1
+    rpc(proxy, "tools/call", {"name": "search", "arguments": {}})
+    assert backend.calls[-2:] == [(CHAT, "search", {}, True), (CHAT, "search", {}, True)]
+
+
+def test_resource_operations_obey_the_policy() -> None:
+    backend = StubBackend()
+    no_list = Proxy(backend, only=["chat", "docs"], policy=ReadOnlyPolicy(deny=("chat/ListMcpResourcesTool",)), log=lambda _: None)
+    assert [r["uri"] for r in rpc(no_list, "resources/list")["result"]["resources"]] == ["docs://b", "shared://x"]
+    assert not any(c[1] == "ListMcpResourcesTool" and c[2]["server"] == CHAT for c in backend.calls)
+    no_read = Proxy(backend, only=["chat"], policy=ReadOnlyPolicy(deny=("ReadMcpResourceTool",)))
+    before = len(backend.calls)
+    error = rpc(no_read, "resources/read", {"uri": "chat://a"})["error"]
+    assert error["code"] == -32602 and "blocked by --read-only" in error["message"]
+    assert not any(c[1] == "ReadMcpResourceTool" for c in backend.calls[before:])
+    denied_everywhere = Proxy(backend, only=["chat"], policy=ReadOnlyPolicy(deny=("ListMcpResourcesTool",)), log=lambda _: None)
+    assert rpc(denied_everywhere, "resources/list")["result"]["resources"] == []
+
+
+def test_empty_only_is_refused() -> None:
+    for only in ([], [""], [" ", ","[1:]]):
+        with pytest.raises(ValueError, match="--only names no server"):
+            Proxy(StubBackend(), only=only)
+    assert len(names(Proxy(StubBackend(), only=None))) == len(TOOLS[CHAT]) + len(TOOLS[DOCS])
+
+
+def test_non_object_params_and_arguments_are_rejected() -> None:
+    backend = StubBackend()
+    proxy = Proxy(backend, only=["chat"])
+    for arguments in ([], None, "x", 0, False):
+        error = rpc(proxy, "tools/call", {"name": "read_channel", "arguments": arguments})["error"]
+        assert error["code"] == -32602 and error["message"] == "arguments must be an object"
+    for params in ([], None, 0, ""):
+        reply = handle(proxy, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+        assert reply["error"]["code"] == -32602
+    assert backend.calls == []
+    assert rpc(proxy, "tools/call", {"name": "read_channel"})["result"]["isError"] is False  # missing: defaults to {}
+    assert handle(proxy, {"jsonrpc": "2.0", "id": 2, "method": "ping"})["result"] == {}
+
+
+@pytest.mark.parametrize("spec", ["0.0.0.0:8765", "[::]:8765", "192.168.1.10:8765", "example.com:80", ":8765", "10.0.0.1",
+                                  "127.0.0.2:8765", "127.1:8765", "[::ffff:127.0.0.1]:1", "LOCALHOST.:1"])
 def test_http_refuses_non_loopback_binds(spec: str) -> None:
     with pytest.raises(ValueError, match=r"refusing to listen|needs HOST:PORT"):
         parse_bind(spec)
@@ -209,11 +293,17 @@ def test_parse_bind_loopback() -> None:
     assert parse_bind("localhost:0") == ("127.0.0.1", 0)
     assert parse_bind("[::1]:9") == ("::1", 9)
     assert parse_bind("8765") == ("127.0.0.1", 8765)
-    assert parse_bind("127.0.0.2:1") == ("127.0.0.2", 1)
     with pytest.raises(ValueError, match="needs HOST:PORT"):
         parse_bind("127.0.0.1:http")
     with pytest.raises(ValueError, match="refusing"):
         HttpProxy(Proxy(StubBackend()), "0.0.0.0", 0)
+    with pytest.raises(ValueError, match="refusing"):
+        HttpProxy(Proxy(StubBackend()), "127.0.0.2", 0)
+    local = HttpProxy(Proxy(StubBackend()), "localhost", 0)
+    try:
+        assert local.host == "127.0.0.1" and local.url.startswith("http://127.0.0.1:")
+    finally:
+        local.close()
 
 
 @pytest.fixture
@@ -263,14 +353,37 @@ def test_streamable_http_session_flow(http_proxy: HttpProxy) -> None:
 
 def test_http_rejects_foreign_host_origin_and_bad_bodies(http_proxy: HttpProxy) -> None:
     init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
-    assert post(http_proxy, init, {"Host": "evil.example:80"})[0] == 403
-    assert post(http_proxy, init, {"Origin": "https://evil.example"})[0] == 403
+    for host in ("evil.example:80", "127.0.0.2:80", "127.1", "localhost.evil:1"):
+        assert post(http_proxy, init, {"Host": host})[0] == 403, host
+    for origin in ("https://evil.example", "null", "http://127.0.0.2:3000", "http://localhost:abc", "file://", "localhost",
+                   "http://localhost/path", "chrome-extension://abc", ""):
+        status, headers, _ = post(http_proxy, init, {"Origin": origin})
+        assert status == 403 and "Mcp-Session-Id" not in headers, origin
     assert post(http_proxy, init, {"Origin": "http://localhost:3000"})[0] == 200
+    assert post(http_proxy, init, {"Origin": "https://[::1]:3000", "Host": "[::1]:1"})[0] == 200
     conn = http.client.HTTPConnection("127.0.0.1", http_proxy.port, timeout=10)
     conn.request("POST", "/mcp", body=b"{oops", headers={"Content-Type": "application/json"})
     response = conn.getresponse()
     assert response.status == 400 and json.loads(response.read())["error"]["code"] == -32700
     conn.close()
+
+
+def test_http_protocol_version_header(http_proxy: HttpProxy) -> None:
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
+    assert post(http_proxy, init, {"MCP-Protocol-Version": "1999-01-01"})[0] == 400
+    status, headers, body = post(http_proxy, init)
+    assert status == 200 and body["result"]["protocolVersion"] == "2025-03-26"
+    sid = headers["Mcp-Session-Id"]
+    assert http_proxy.sessions[sid] == "2025-03-26"
+    ping = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+    assert post(http_proxy, ping, {"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-03-26"})[0] == 200
+    assert post(http_proxy, ping, {"Mcp-Session-Id": sid})[0] == 200  # no header: the negotiated version
+    status, _, body = post(http_proxy, ping, {"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"})
+    assert status == 400 and "does not match" in body["error"]["message"]
+    status, _, body = post(http_proxy, ping, {"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2099-01-01"})
+    assert status == 400 and "unsupported MCP-Protocol-Version" in body["error"]["message"]
+    failed = post(http_proxy, {"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": []})
+    assert failed[0] == 200 and "error" in failed[2] and "Mcp-Session-Id" not in failed[1]  # no session from an error
 
 
 def test_http_bearer_token() -> None:

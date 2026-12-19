@@ -96,6 +96,8 @@ KEPT_PREFIXED_VARS = frozenset({
     "ANTHROPIC_AUTH_TOKEN",
 })
 SCRUBBED_PREFIXES = ("CLAUDE_CODE_", "CLAUDE_AGENT_SDK_", "ANTHROPIC_")
+# Secrets of this package that only the process that reads them needs (the MCP proxy's HTTP bearer token).
+PRIVATE_VARS = frozenset({"CMCP_MCP_TOKEN"})
 
 type ToolInput = Mapping[str, object]
 type JSON = dict[str, object]
@@ -199,7 +201,7 @@ def child_env(base_url: str, config_dir: str | os.PathLike[str] | None, base: Ma
     source = os.environ if base is None else base
     env: dict[str, str] = {}
     for key, value in source.items():
-        if key in NESTED_SESSION_VARS:
+        if key in NESTED_SESSION_VARS or key in PRIVATE_VARS:
             continue
         if key.startswith(SCRUBBED_PREFIXES) and key not in KEPT_PREFIXED_VARS:
             continue

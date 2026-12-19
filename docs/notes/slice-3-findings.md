@@ -15,12 +15,11 @@ Temporary `XDG_CACHE_HOME` (own daemon), default profile, real Claude Code, Slac
 
 ## Decisions
 
-- **Classifier** (`policy.py`) follows design section 8 literally: config deny, config allow, write words,
-  read words, fail closed. Names split into words (`_ - . /`, camelCase) and vocabulary matches whole words or word
-  sequences anywhere in the name, because MCP tools carry a vendor prefix (`<vendor>_read_channel`). `resolve` is
-  both a write word and a read prefix in the design; the write rule runs first, so `resolve_*` is blocked unless
-  `read_only.allow` lists it. Config deny beats config allow. Globs match `tool` or `<server>/<tool>` (key or full
-  name).
+- **Classifier** (`policy.py`) follows design section 8: config deny, config allow, write words anywhere, a read
+  prefix leading the name (after the server's own prefix) or an exact read-only name, otherwise fail closed. See
+  review round 1 below. `resolve` is both a write word and a read prefix in the design; the write rule runs first,
+  so `resolve_*` is blocked unless `read_only.allow` lists it. Config deny beats config allow. Globs match `tool`
+  or `<server>/<tool>` (key or full name).
 - **Proxy naming:** one source is unprefixed; with several (built-ins count as the source `builtin`) every tool is
   `<key>__<tool>`, the key sanitized to `[A-Za-z0-9_-]`. A name clash is logged and the later tool skipped.
   Without `--only`, every connected server is offered by slug (deduplicated across profiles; routing picks the
@@ -50,3 +49,25 @@ Temporary `XDG_CACHE_HOME` (own daemon), default profile, real Claude Code, Slac
 - The per-call timeout is the global `--call-timeout`, so `--timeout 2h` stays free for `cmcp watch` as the design
   uses it. Global options are parsed out of the whole line before the command, so a watch flag must not reuse a
   global name (`--json`, `--read-only`, `--profile`, ... are already global and visible in `ctx.args`).
+
+## Review round 1 changes
+
+- **Classifier:** a read word must lead the name (after an optional prefix naming the tool's own server, taken from
+  the key and the full server name), or the whole name must be a read-only name. `mark_as_read`, `change_status`
+  and `clear_list` fail closed. Live Slack still offers the same 15 read tools, because `slack_` is the server's
+  own prefix.
+- **Bound dispatch:** `Client.resolve(key)` (daemon method `resolve`) returns the entry a key routes to now, and
+  `call_each(..., exact=True)` (also `call`/`call_many`) accepts only exact server names, for the server and for the
+  resource tools' `server` input. The proxy and the CLI check the policy on (canonical tool, key, full name) and
+  dispatch to that exact name, so a refreshed alias or slug cannot reroute an authorized call; the next
+  `tools/list` re-resolves and re-checks. `OfferChanged` retries go to the same exact server. The daemon protocol is
+  now 2, so a client restarts an older daemon that would ignore `exact`.
+- **Batch** rows resolve their spec like a direct call; **resources** (CLI and proxy) and the **`--verify`** probe
+  and its resource listing run the policy first.
+- **Proxy input:** only a missing `params` or `arguments` defaults to `{}`; any other non-object is -32602 before
+  dispatch. An explicit empty `--only` is refused.
+- **HTTP:** exact loopback allowlist for bind, `Host` and `Origin` (`null` and malformed origins are 403), sessions
+  remember their negotiated version, and `MCP-Protocol-Version` must be supported and match.
+- `CMCP_MCP_TOKEN` is dropped from the daemon's and every worker's environment (`engine.PRIVATE_VARS`).
+- `emit-pyi` writes docstrings as `repr` literals; `doctor` runs `claude --version` with the daemon's scrubbed
+  environment and fails the check on a non-zero exit or a timeout.

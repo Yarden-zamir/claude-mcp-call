@@ -4,15 +4,19 @@ Claude Code strips MCP `annotations` (`readOnlyHint`) from the tools it offers, 
 before anything runs:
 
 1. `read_only.deny` globs from the config block a tool; then `read_only.allow` globs permit it.
-2. A tool whose name contains a write or action word (`send`, `create`, `update`, `navigate`, ...) is blocked.
-3. A remaining tool is permitted only when its name contains a read word (`get`, `list`, `read`, `search`, ...) or
-   is one of a few read-only names (`whoami`, `ping`, `status`, `health`, the MCP resource tools).
-4. Everything else is blocked.
+2. A tool whose name contains a write or action word anywhere (`send`, `create`, `update`, `navigate`, ...) is
+   blocked.
+3. A remaining tool is permitted only when its name starts with a read prefix (`get_*`, `list_*`, `read_*`,
+   `search_*`, ...), optionally after a prefix naming its own server (`chat_read_channel` on server `chat`), or is
+   exactly one of a few read-only names (`whoami`, `ping`, `status`, `health`, the MCP resource tools).
+4. Everything else is blocked: `mark_as_read`, `change_status` and `clear_list` contain read words, but not as the
+   leading verb, so they fail closed.
 
-Names are split into lowercase words at `_`, `-`, `.`, `/`, spaces and camelCase boundaries, so `chat_read_channel`,
-`searchTrackerIssuesUsingQuery` and `ListMcpResourcesTool` all classify by their verbs. A word matches only as a whole
-word: `posts` is not `post`, `settings` is not `set`. Globs (fnmatch, case-sensitive) match the tool name, or
-`<server>/<tool>` where server is the key used (alias or slug) or the full server name.
+Names are split into lowercase words at `_`, `-`, `.`, `/`, spaces and camelCase boundaries
+(`searchTrackerIssues` -> search, tracker, issues). A word matches only as a whole word: `posts` is not `post`,
+`settings` is not `set`. A server prefix is recognized only from the servers the caller names (the key used and the
+full server name, including each `plugin:a:b` part and the name after `claude.ai `). Globs (fnmatch, case-sensitive)
+match the tool name, or `<server>/<tool>` where server is the key used (alias or slug) or the full server name.
 """
 
 import fnmatch
@@ -22,7 +26,7 @@ from dataclasses import dataclass
 
 from .config import Config
 
-__all__ = ["READ_NAMES", "READ_WORDS", "WRITE_WORDS", "ReadOnlyPolicy", "Verdict", "words"]
+__all__ = ["READ_NAMES", "READ_PREFIXES", "WRITE_WORDS", "ReadOnlyPolicy", "Verdict", "server_prefixes", "words"]
 
 # Section 8 of the design: any of these (as whole words, or word sequences) blocks the tool.
 WRITE_WORDS: tuple[str, ...] = (
@@ -32,14 +36,15 @@ WRITE_WORDS: tuple[str, ...] = (
     "navigate", "click", "type", "form_input", "javascript", "computer", "file_upload", "tabs_create", "tabs_close",
     "resize",
 )
-# Read prefixes (`get_*`, ...): permitted when one of these words (or word sequences) appears in the name.
-READ_WORDS: tuple[str, ...] = (
+# Read prefixes (`get_*`, ...): permitted when the name starts with one, after an optional server prefix.
+READ_PREFIXES: tuple[str, ...] = (
     "get", "list", "read", "search", "find", "fetch", "query", "describe", "inspect", "check", "show", "view",
     "lookup", "resolve", "diff", "analyze", "suggest", "validate", "count", "tabs_context", "read_console",
-    "read_network", "get_page_text", "read_page", "list_connected_browsers",
+    "read_network",
 )
-# Read-only names: permitted as a whole word too.
-READ_NAMES: tuple[str, ...] = ("whoami", "ping", "status", "health", "ListMcpResourcesTool", "ReadMcpResourceTool")
+# Read-only names: permitted only as the whole name (after an optional server prefix).
+READ_NAMES: tuple[str, ...] = ("whoami", "ping", "status", "health", "list_connected_browsers", "get_page_text", "read_page",
+                               "ListMcpResourcesTool", "ReadMcpResourceTool")
 
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _SEP = re.compile(r"[^A-Za-z0-9]+")
@@ -59,6 +64,42 @@ def _first(name_words: Sequence[str], vocabulary: Iterable[str]) -> str | None:
     for entry in vocabulary:
         if _contains(name_words, words(entry)):
             return entry
+    return None
+
+
+CONNECTOR_PREFIX = "claude.ai "
+
+
+def server_prefixes(servers: Iterable[str]) -> set[tuple[str, ...]]:
+    """Word sequences a tool name may start with to name its own server: each server name or key, every part of a
+    `plugin:a:b` name, and a connector's name without `claude.ai `."""
+    out: set[tuple[str, ...]] = set()
+    for server in servers:
+        candidates = [server, server.removeprefix(CONNECTOR_PREFIX), server.removeprefix("claude-in-")]
+        if server.startswith("plugin:"):
+            candidates += server.split(":")[1:]
+        out.update(w for c in candidates if (w := words(c)))
+    return out
+
+
+def _stems(name_words: tuple[str, ...], servers: Iterable[str]) -> list[tuple[str, ...]]:
+    """The name, and the name without each server prefix it starts with (something must remain)."""
+    stems = [name_words]
+    for prefix in server_prefixes(servers):
+        if len(name_words) > len(prefix) and name_words[: len(prefix)] == prefix:
+            stems.append(name_words[len(prefix):])
+    return stems
+
+
+def _read_match(stems: Sequence[tuple[str, ...]]) -> str | None:
+    for stem in stems:
+        for name in READ_NAMES:
+            if stem == words(name):
+                return f"read-only name {name!r}"
+        for prefix in READ_PREFIXES:
+            p = words(prefix)
+            if stem[: len(p)] == p:
+                return f"read prefix '{prefix}_*'"
     return None
 
 
@@ -90,7 +131,8 @@ class ReadOnlyPolicy:
         used and the full name), for `<server>/<tool>` globs."""
         if not self.enabled:
             return Verdict(True, "read-only mode is off")
-        subjects = [tool, *(f"{s}/{tool}" for s in servers if s)]
+        servers = [s for s in servers if s]
+        subjects = [tool, *(f"{s}/{tool}" for s in servers)]
         for pattern in self.deny:
             if any(fnmatch.fnmatchcase(s, pattern) for s in subjects):
                 return Verdict(False, f"blocked by config read_only.deny {pattern!r}")
@@ -100,11 +142,9 @@ class ReadOnlyPolicy:
         name_words = words(tool)
         if (verb := _first(name_words, WRITE_WORDS)) is not None:
             return Verdict(False, f"blocked: write or action word {verb!r}")
-        if (verb := _first(name_words, READ_WORDS)) is not None:
-            return Verdict(True, f"allowed: read word {verb!r}")
-        if (verb := _first(name_words, READ_NAMES)) is not None:
-            return Verdict(True, f"allowed: read-only name {verb!r}")
-        return Verdict(False, "blocked: no read word in the name (read-only mode fails closed)")
+        if (match := _read_match(_stems(name_words, servers))) is not None:
+            return Verdict(True, f"allowed: {match}")
+        return Verdict(False, "blocked: the name does not start with a read prefix (read-only mode fails closed)")
 
     def allows(self, tool: str, servers: Iterable[str] = ()) -> bool:
         return self.classify(tool, servers).allowed

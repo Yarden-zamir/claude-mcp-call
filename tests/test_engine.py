@@ -52,10 +52,10 @@ def test_child_env_scrubs_nested_session_and_isolates_profile() -> None:
         "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_CODE_MESSAGING_TOKEN": "secret", "CLAUDE_PID": "1", "CLAUDE_AGENT_SDK_VERSION": "1",
         "CLAUDE_CONFIG_DIR": "/parent/profile", "ANTHROPIC_BASE_URL": "https://api.anthropic.com", "ANTHROPIC_CUSTOM_HEADERS": "x",
         "ANTHROPIC_MODEL": "opus", "ANTHROPIC_API_KEY": "k", "CLAUDE_CODE_OAUTH_TOKEN": "t", "CLAUDE_CODE_USE_BEDROCK": "1",
-        "NO_PROXY": "corp.example",
+        "NO_PROXY": "corp.example", "CMCP_MCP_TOKEN": "proxy-bearer",
     }
     env = child_env("http://127.0.0.1:5", None, parent)
-    for key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_SESSION_ID",
+    for key in ("CMCP_MCP_TOKEN", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_SESSION_ID",
                 "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_PID", "CLAUDE_AGENT_SDK_VERSION", "CLAUDE_CONFIG_DIR",
                 "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_MODEL"):
         assert key not in env, key

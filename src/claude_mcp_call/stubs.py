@@ -24,14 +24,10 @@ def class_name(key: str) -> str:
 
 
 def _doc(text: str, indent: str) -> str:
-    body = text.strip().replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
-    if not body:
-        return ""
-    lines = body.splitlines()
-    if len(lines) == 1:
-        return f'{indent}"""{lines[0]}"""\n'
-    inner = "\n".join(f"{indent}{line}" if line.strip() else "" for line in lines[1:])
-    return f'{indent}"""{lines[0]}\n{inner}\n{indent}"""\n'
+    """A docstring statement as an escaped literal (`repr`), so any description (quotes at the end, backslashes,
+    triple quotes, control characters) yields valid Python with the exact text as its value."""
+    body = text.strip()
+    return f"{indent}{body!r}\n" if body else ""
 
 
 def _method(spec: ToolSpec) -> str:

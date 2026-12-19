@@ -282,3 +282,95 @@ def test_verify_through_the_cli(home: Path) -> None:
     assert run.code == 0, run.err
     assert "1. ok trap" in run.out and "4. ok probe" in run.out and "ok: $0" in run.out
     assert cmcp("--verify", "echo").code == 2
+
+
+def write_config(tmp_path: Path, data: dict[str, object]) -> None:
+    path = tmp_path / "config" / "claude-mcp-call" / "config.json"  # XDG_CONFIG_HOME of the isolated home
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+def executed(log: Path) -> list[str]:
+    return [line.split()[1] for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def test_read_only_rejects_unknown_actions(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log = tmp_path / "exec.log"
+    monkeypatch.setenv("FAKE_EXEC_LOG", str(log))
+    listed = [line.split("\t")[0] for line in cmcp("--read-only", "tools", "echo").out.splitlines()]
+    assert listed == ["whoami"]  # mark_as_read contains `read`, but not as its leading verb
+    blocked = cmcp("--read-only", "echo", "mark_as_read")
+    assert blocked.code == 1 and "blocked by --read-only" in blocked.err and "does not start with a read prefix" in blocked.err
+    row = json.loads(cmcp("--read-only", "batch", stdin=json.dumps({"server": "echo", "tool": "mark_as_read"})).out)
+    assert row["ok"] is False and "blocked by --read-only" in row["error"]
+    assert "mcp__echo__mark_as_read" not in executed(log)
+    assert cmcp("echo", "mark_as_read").out == "marked"  # without --read-only it runs
+
+
+def test_batch_applies_the_direct_call_policy_through_aliases(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write_config(tmp_path, {"aliases": {"short": "echo"}, "read_only": {"deny": ["echo/whoami"]}})
+    log = tmp_path / "exec.log"
+    monkeypatch.setenv("FAKE_EXEC_LOG", str(log))
+    direct = cmcp("--read-only", "short", "whoami")
+    assert direct.code == 1 and "blocked by config read_only.deny 'echo/whoami'" in direct.err
+    rows = [{"server": "short", "tool": "whoami"}, {"server": "echo", "tool": "whoami"}, {"server": "short", "tool": "nope"}]
+    out = [json.loads(line) for line in cmcp("--read-only", "batch", stdin="\n".join(map(json.dumps, rows))).out.splitlines()]
+    assert [o["ok"] for o in out] == [False, False, False]
+    assert "read_only.deny 'echo/whoami'" in out[0]["error"] and "read_only.deny 'echo/whoami'" in out[1]["error"]
+    assert "has no tool 'nope'" in out[2]["error"] and out[2]["type"] == "RegistryError"
+    assert "mcp__echo__whoami" not in executed(log)
+    assert json.loads(cmcp("batch", stdin=json.dumps(rows[0])).out)["text"] == "default"  # the alias resolves
+
+
+def test_resource_commands_obey_the_policy(home: Path, tmp_path: Path) -> None:
+    write_config(tmp_path, {"read_only": {"deny": ["echo/ListMcpResourcesTool", "ReadMcpResourceTool"]}})
+    listing = cmcp("--read-only", "resources", "echo")
+    assert listing.code == 1 and "blocked by config read_only.deny 'echo/ListMcpResourcesTool'" in listing.err
+    merged = cmcp("--read-only", "--json", "resources")
+    raw = json.loads(merged.json()["text"])
+    assert raw and all(item["server"] != "echo" for item in raw) and "skipped" in merged.err
+    for argv in (("resource", "echo", "file:///a"), ("builtin", "ReadMcpResourceTool", "server=echo", "uri=file:///a"),
+                 ("builtin", "ListMcpResourcesTool", "server=echo")):
+        run = cmcp("--read-only", *argv)
+        assert run.code == 1 and "blocked by" in run.err, argv
+    assert '"server": "claude.ai Echo"' in cmcp("--read-only", "builtin", "ListMcpResourcesTool", "server=echo-claudeai").out
+    assert "resource body" in cmcp("resource", "echo", "file:///a").out  # without --read-only
+
+
+def test_mcp_refuses_an_explicit_empty_only(home: Path) -> None:
+    for argv in (("mcp", "--only", ""), ("mcp", "--only", ","), ("mcp", "--only", " , ", "--http", "127.0.0.1:0")):
+        run = cmcp(*argv)
+        assert run.code == 2 and "--only names no server" in run.err, argv
+
+
+def test_verify_honours_read_only_and_secondary_slugs(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log = tmp_path / "exec.log"
+    monkeypatch.setenv("FAKE_EXEC_LOG", str(log))
+    blocked = cmcp("--read-only", "--verify", "echo", "echo")
+    assert blocked.code == 1 and "probe echo/echo is blocked by --read-only" in blocked.err and blocked.out == ""
+    assert executed(log) == []
+    write_config(tmp_path, {"read_only": {"deny": ["ListMcpResourcesTool"]}})
+    allowed = cmcp("--read-only", "--verify", "echo", "whoami")
+    assert allowed.code == 0, allowed.err
+    assert "4. ok probe: ListMcpResourcesTool skipped (blocked by --read-only); echo/whoami" in allowed.out
+    secondary = cmcp("--verify", "echo-claudeai", "echo", '{"n": 1}')
+    assert secondary.code == 0, secondary.err
+    assert "claude.ai Echo/echo" in secondary.out
+
+
+def test_doctor_reports_a_failing_claude(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_VERSION_FAIL", "1")
+    monkeypatch.setenv("CMCP_MCP_TOKEN", "proxy-bearer")
+    run = cmcp("doctor")
+    assert run.code == 1 and "FAIL  claude" in run.out and "exited 4" in run.out
+
+
+def test_emit_pyi_escapes_any_description() -> None:
+    tricky = ['Return "ready"', "ends with a backslash \\", 'has """ triple', "multi\nline\n\twith tab", "'single'", "\x00nul"]
+    specs = [ToolSpec("s", f"t{i}", "w", d, {"properties": {"a": {"type": "string", "description": d}}}) for i, d in enumerate(tricky)]
+    text = emit_pyi("s", specs)
+    tree = ast.parse(text)
+    compile(text, "s.pyi", "exec")
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef))
+    docs = [ast.get_docstring(m, clean=False) for m in cls.body if isinstance(m, ast.FunctionDef)]
+    assert [str(d).split("\n\nArgs:")[0] for d in docs] == [d.strip() for d in tricky]

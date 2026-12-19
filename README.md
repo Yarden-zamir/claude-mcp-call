@@ -63,9 +63,13 @@ cmcp mcp --only chat,docs --http 127.0.0.1:8765  # Streamable HTTP at http://127
 - One server gives its own tool names (`read_channel`); several give `<alias>__<tool>` (`chat__read_channel`).
   Without `--only`, every connected server is offered under its slug. `--builtin WebFetch` adds built-ins as one more
   source (`builtin__WebFetch`). `--profile`, `--cwd` and `--chrome` work as on the command line.
-- `--http` binds loopback addresses only (`127.0.0.1`, `::1`, `localhost`) and refuses `0.0.0.0` or any other
-  address. It rejects requests whose `Host` or `Origin` is not loopback, gives sessions through `Mcp-Session-Id`, and
-  with `--token TOKEN` (or `$CMCP_MCP_TOKEN`) requires `Authorization: Bearer TOKEN`.
+- `--only` must name at least one server; an empty `--only ""` is an error, never "everything".
+- `--http` binds exactly `127.0.0.1`, `::1` or `localhost` (as `127.0.0.1`) and refuses `0.0.0.0`, `127.0.0.2` or
+  any other address. Requests whose `Host` is not one of those names, or whose `Origin` is present but not an
+  http(s) origin on one of them (`null` included), get 403. `initialize` opens a session (`Mcp-Session-Id`) that
+  remembers the negotiated protocol version; an unsupported or different `MCP-Protocol-Version` header gets 400.
+  With `--token TOKEN` (or `$CMCP_MCP_TOKEN`) every request needs `Authorization: Bearer TOKEN`; the token never
+  reaches the daemon or Claude Code workers.
 
 ### Read-only mode (use it for agents)
 
@@ -78,13 +82,19 @@ classifier decides by name, before anything runs, and fails closed:
    `merge`, `assign`, `schedule`, `upload`, `complete`, `respond`, `reply`, `comment`, `react`, `run`, `exec`,
    `execute`, `trigger`, `install`, `uninstall`, `navigate`, `click`, `type`, `form_input`, `javascript`,
    `computer`, `file_upload`, `tabs_create`, `tabs_close`, `resize`.
-3. Otherwise it is permitted only when its name contains a read word: `get`, `list`, `read`, `search`, `find`,
-   `fetch`, `query`, `describe`, `inspect`, `check`, `show`, `view`, `lookup`, `diff`, `analyze`, `suggest`,
-   `validate`, `count`, `tabs_context`, or is `whoami`, `ping`, `status` or `health`. Everything else is blocked.
+3. Otherwise it is permitted only when its name starts with a read prefix (`get_*`, `list_*`, `read_*`,
+   `search_*`, `find_*`, `fetch_*`, `query_*`, `describe_*`, `inspect_*`, `check_*`, `show_*`, `view_*`, `lookup_*`,
+   `diff_*`, `analyze_*`, `suggest_*`, `validate_*`, `count_*`, `tabs_context_*`, `read_console_*`,
+   `read_network_*`), or is exactly `whoami`, `ping`, `status`, `health`, `list_connected_browsers`,
+   `get_page_text`, `read_page` or an MCP resource tool. A prefix naming the tool's own server may come first
+   (`chat_read_channel` on server `chat` or `plugin:chat:chat`). Everything else is blocked: `mark_as_read`,
+   `change_status` and `clear_list` contain read words but do not start with one.
 
 Names split into words at `_`, `-`, `.` and camelCase (`searchIssuesUsingQuery` -> search, issues, using, query),
-and words match whole (`list_posts` is a read; `update_settings` is a write). `resolve` is a write word, so a
-`resolve_*` lookup tool needs a `read_only.allow` entry. Globs match the tool name or `<server>/<tool>`:
+and words match whole (`list_posts` is a read; `update_settings` is a write). A vendor prefix that is not the
+server's own name (`mail_search` on server `office`) fails closed; permit it with `read_only.allow`. `resolve` is a
+write word, so a `resolve_*` lookup tool needs a `read_only.allow` entry too. Globs match the tool name or
+`<server>/<tool>` (the key you used or the full server name):
 
 ```json
 {"read_only": {"allow": ["resolve_library_id", "docs/render_*"], "deny": ["*_secret*"]}}
@@ -92,6 +102,10 @@ and words match whole (`list_posts` is a read; `update_settings` is a write). `r
 
 `cmcp tools <server> --read-only` lists exactly what is permitted (and names the blocked tools on stderr);
 `cmcp help <server> <tool>` gives the verdict and its reason. Blocked tools are not listed and cannot be called.
+The same check runs before every dispatch: direct calls, `batch` rows (after resolving aliases to the canonical
+tool and server), `builtin`, `resources`, `resource`, the proxy's `tools/call`, `resources/list` and
+`resources/read`, and the `--verify` probe. A checked call is sent to the exact server name it was checked against,
+so an alias or slug that changes meaning later (after `cmcp daemon refresh`) can never reroute it.
 
 ## Use
 

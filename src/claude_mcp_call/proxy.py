@@ -12,7 +12,6 @@ give `<alias>__<tool>`. `--read-only` lists and runs only the tools `ReadOnlyPol
 import base64
 import contextlib
 import http.server
-import ipaddress
 import json
 import re
 import secrets
@@ -54,9 +53,10 @@ class Backend(Protocol):
     """What the proxy needs from a `Client`."""
 
     def servers(self) -> list[ServerEntry]: ...
+    def resolve(self, server: str) -> ServerEntry: ...
     def tools(self, server: str) -> list[ToolSpec]: ...
     def call(self, server: str, tool: str, input: Mapping[str, object] | None = None, *,
-             coalesce_ttl: float | None = None) -> Answer: ...
+             coalesce_ttl: float | None = None, exact: bool = False) -> Answer: ...
 
 
 class RpcError(Exception):
@@ -69,19 +69,22 @@ class RpcError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class Exposed:
-    """One tool as the proxy offers it: `name` is the MCP name, `key` the server key (`""`: a built-in)."""
+    """One tool as the proxy offers it: `name` is the MCP name, `key` the server key the user gave, `server` the
+    exact server name it was authorized for (`""` for both: a built-in)."""
 
     name: str
     key: str
+    server: str
     spec: ToolSpec
 
 
 def call_retrying(backend: Backend, server: str, tool: str, input: Mapping[str, object]) -> Answer:
-    """One call; an `OfferChanged` (nothing ran, the offer moved under the plan) is tried once more."""
+    """One call bound to an exact server name (never rerouted by an alias or slug). An `OfferChanged` (nothing ran,
+    the offer moved under the plan) is tried once more, on the same server."""
     try:
-        return backend.call(server, tool, input)
+        return backend.call(server, tool, input, exact=True)
     except OfferChanged:
-        return backend.call(server, tool, input)
+        return backend.call(server, tool, input, exact=True)
 
 
 def _prefix(key: str) -> str:
@@ -95,26 +98,30 @@ def stderr_log(message: str) -> None:
 
 class Proxy:
     """The protocol core, independent of the transport: `handle_payload` takes one decoded JSON-RPC message (or a
-    batch) and returns the response (None for notifications)."""
+    batch) and returns the response (None for notifications).
 
-    def __init__(self, backend: Backend, *, only: Sequence[str] = (), builtins: Sequence[str] = (),
+    `only=None` offers every connected server; a sequence offers exactly those keys and must name at least one.
+    Every tool and resource call is checked against `policy` and dispatched to the exact server name it was
+    authorized for, so a refreshed alias or slug can never send it to another server."""
+
+    def __init__(self, backend: Backend, *, only: Sequence[str] | None = None, builtins: Sequence[str] = (),
                  policy: ReadOnlyPolicy | None = None, log: Callable[[str], None] = stderr_log):
         self.backend = backend
-        self.only = tuple(dict.fromkeys(k for k in only if k))
+        self.only = None if only is None else tuple(dict.fromkeys(k.strip() for k in only if k.strip()))
+        if self.only is not None and not self.only:
+            raise ValueError("--only names no server; leave it out to offer every connected server")
         self.builtins = tuple(dict.fromkeys(b for b in builtins if b and b not in RESOURCE_TOOLS))
         self.policy = policy or ReadOnlyPolicy(enabled=False)
         self.log = log
         self._lock = threading.Lock()
         self._table: dict[str, Exposed] | None = None
-        self._resource_owner: dict[str, str] = {}
-        self.protocol_version = PROTOCOL_VERSIONS[0]
-        self.client_info: object = None
+        self._resource_owner: dict[str, tuple[str, str]] = {}  # uri -> (key, exact server name)
 
     # -- discovery --
 
     def keys(self) -> list[str]:
         """The server keys exposed: `--only`, else every connected server by its slug."""
-        if self.only:
+        if self.only is not None:
             return list(self.only)
         seen: dict[str, None] = {}
         for entry in self.backend.servers():
@@ -122,33 +129,33 @@ class Proxy:
                 seen.setdefault(entry.slug)
         return list(seen)
 
-    def _sources(self, keys: Sequence[str]) -> int:
-        return len(keys) + (1 if self.builtins else 0)
+    def _entries(self, keys: Sequence[str]) -> list[tuple[str, ServerEntry]]:
+        out = []
+        for key in keys:
+            try:
+                out.append((key, self.backend.resolve(key)))
+            except Exception as exc:  # one server that cannot answer never hides the others
+                self.log(f"server {key!r} is unavailable: {exc}")
+        return out
 
     def build(self) -> dict[str, Exposed]:
         keys = self.keys()
-        prefixed = self._sources(keys) > 1
+        prefixed = len(keys) + (1 if self.builtins else 0) > 1
         table: dict[str, Exposed] = {}
 
-        def add(key: str, spec: ToolSpec, source: str) -> None:
-            names = [key, spec.server] if key else []
-            verdict = self.policy.classify(spec.name, names)
-            if not verdict:
+        def add(key: str, server: str, spec: ToolSpec, source: str) -> None:
+            if not self.policy.classify(spec.name, [key, server] if server else []):
                 return
             name = f"{_prefix(source)}__{spec.name}" if prefixed else spec.name
             if name in table:
                 self.log(f"skipping {source}/{spec.name}: the name {name!r} is taken by {table[name].key or BUILTIN_SOURCE}")
                 return
-            table[name] = Exposed(name, key, spec)
+            table[name] = Exposed(name, key, server, spec)
 
-        for key in keys:
-            try:
-                specs = self.backend.tools(key)
-            except Exception as exc:  # one server that cannot answer never hides the others
-                self.log(f"server {key!r} is unavailable: {exc}")
-                continue
-            for spec in specs:
-                add(key, spec, key)
+        for key, entry in self._entries(keys):
+            for spec in entry.tools:
+                if spec.server == entry.name:
+                    add(key, entry.name, spec, key)
         if self.builtins:
             try:
                 specs = self.backend.tools("")
@@ -158,7 +165,7 @@ class Proxy:
             offered = {s.name: s for s in specs}
             for name in self.builtins:
                 if name in offered:
-                    add("", offered[name], BUILTIN_SOURCE)
+                    add("", "", offered[name], BUILTIN_SOURCE)
                 else:
                     self.log(f"built-in tool {name!r} is not offered by Claude Code")
         with self._lock:
@@ -192,7 +199,7 @@ class Proxy:
             return _error(rid, INVALID_REQUEST, "missing method")
         if not has_id:
             return None  # notifications: initialized, cancelled, roots changed ...
-        params = message.get("params") or {}
+        params = message.get("params", {})  # only a missing field defaults; null or [] is rejected
         if not isinstance(params, dict):
             return _error(rid, INVALID_PARAMS, "params must be an object")
         try:
@@ -224,11 +231,10 @@ class Proxy:
 
     def initialize(self, params: JSON) -> JSON:
         requested = params.get("protocolVersion")
-        self.protocol_version = requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
-        self.client_info = params.get("clientInfo")
+        version = requested if isinstance(requested, str) and requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
         mode = " Read-only mode: only tools the read-only classifier permits are listed and run." if self.policy.enabled else ""
         return {
-            "protocolVersion": self.protocol_version,
+            "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False, "subscribe": False}},
             "serverInfo": {"name": "claude-mcp-call", "title": "claude-mcp-call", "version": VERSION},
             "instructions": "Tools and resources of the MCP servers that Claude Code is connected to, called through "
@@ -253,19 +259,22 @@ class Proxy:
             raise RpcError(INVALID_PARAMS, f"unknown tool: {name}" + (" (or blocked by --read-only)" if self.policy.enabled else ""))
         return item
 
+    def _authorize(self, tool: str, key: str, server: str, what: str) -> None:
+        verdict = self.policy.classify(tool, [key, server] if server else [])
+        if not verdict:
+            raise RpcError(INVALID_PARAMS, f"{what} is blocked by --read-only ({verdict.reason})")
+
     def call_tool(self, params: JSON) -> JSON:
         name = params.get("name")
-        arguments = params.get("arguments") or {}
+        arguments = params.get("arguments", {})  # only a missing field defaults
         if not isinstance(name, str):
             raise RpcError(INVALID_PARAMS, "tools/call needs a tool name")
         if not isinstance(arguments, dict):
             raise RpcError(INVALID_PARAMS, "arguments must be an object")
         item = self._lookup(name)
-        verdict = self.policy.classify(item.spec.name, [item.key, item.spec.server] if item.key else [])
-        if not verdict:
-            raise RpcError(INVALID_PARAMS, f"{name} is blocked by --read-only ({verdict.reason})")
+        self._authorize(item.spec.name, item.key, item.server, name)
         try:
-            answer = call_retrying(self.backend, item.key, item.spec.name, arguments)
+            answer = call_retrying(self.backend, item.server, item.spec.name, arguments)
         except ToolFailed as exc:
             return {"content": [{"type": "text", "text": exc.reason}], "isError": True}
         except Exception as exc:  # routing, worker and daemon failures are tool errors the agent can read
@@ -276,10 +285,13 @@ class Proxy:
 
     def list_resources(self) -> list[JSON]:
         out: list[JSON] = []
-        owners: dict[str, str] = {}
-        for key in self.keys():
+        owners: dict[str, tuple[str, str]] = {}
+        for key, entry in self._entries(self.keys()):
+            if not self.policy.classify("ListMcpResourcesTool", [key, entry.name]):
+                self.log(f"resources of {key!r} are not listed: ListMcpResourcesTool is blocked by --read-only")
+                continue
             try:
-                answer = call_retrying(self.backend, "", "ListMcpResourcesTool", {"server": key})
+                answer = call_retrying(self.backend, "", "ListMcpResourcesTool", {"server": entry.name})
             except Exception as exc:
                 self.log(f"resources of {key!r} are unavailable: {exc}")
                 continue
@@ -288,7 +300,7 @@ class Proxy:
                 assert isinstance(uri, str)
                 if uri in owners:
                     continue
-                owners[uri] = key
+                owners[uri] = (key, entry.name)
                 out.append(item)
         with self._lock:
             self._resource_owner = owners
@@ -298,19 +310,23 @@ class Proxy:
         uri = params.get("uri")
         if not isinstance(uri, str) or not uri:
             raise RpcError(INVALID_PARAMS, "resources/read needs a uri")
-        keys = self.keys()
         with self._lock:
-            key = self._resource_owner.get(uri)
-        if key is None and len(keys) == 1:
-            key = keys[0]
-        if key is None:
-            self.list_resources()
-            with self._lock:
-                key = self._resource_owner.get(uri)
-        if key is None:
+            owner = self._resource_owner.get(uri)
+        if owner is None:
+            keys = self.keys()
+            if len(keys) == 1:
+                entries = self._entries(keys)
+                owner = (keys[0], entries[0][1].name) if entries else None
+            else:
+                self.list_resources()
+                with self._lock:
+                    owner = self._resource_owner.get(uri)
+        if owner is None:
             raise RpcError(RESOURCE_NOT_FOUND, f"resource not found: {uri}", {"uri": uri})
+        key, server = owner
+        self._authorize("ReadMcpResourceTool", key, server, f"reading {uri}")
         try:
-            answer = call_retrying(self.backend, "", "ReadMcpResourceTool", {"server": key, "uri": uri})
+            answer = call_retrying(self.backend, "", "ReadMcpResourceTool", {"server": server, "uri": uri})
         except ToolFailed as exc:
             raise RpcError(RESOURCE_NOT_FOUND, exc.reason, {"uri": uri}) from None
         return {"contents": resource_contents(uri, answer)}
@@ -421,17 +437,23 @@ def serve_stdio(proxy: Proxy, stdin: Iterable[bytes] | None = None, stdout: IO[b
 
 
 def _is_loopback(host: str) -> bool:
-    if host.lower() == "localhost":
-        return True
+    """Exactly `127.0.0.1`, `::1` or `localhost` (no other 127/8 address, no other spelling)."""
+    return host.lower() in LOOPBACK_NAMES
+
+
+def _origin_ok(origin: str) -> bool:
+    """An `Origin` header is accepted only as http(s) on a loopback host; `null`, opaque and malformed origins fail."""
     try:
-        return ipaddress.ip_address(host).is_loopback
+        parts = urlsplit(origin)
+        parts.port  # noqa: B018 - raises ValueError for a malformed port
     except ValueError:
         return False
+    return parts.scheme in ("http", "https") and _is_loopback(parts.hostname or "") and parts.path in ("", "/")
 
 
 def parse_bind(spec: str) -> tuple[str, int]:
-    """`127.0.0.1:8765`, `[::1]:8765`, `localhost:8765` or a bare port. Anything that is not a loopback address
-    (`0.0.0.0`, `::`, a LAN address, another host name) raises ValueError."""
+    """`127.0.0.1:8765`, `[::1]:8765`, `localhost:8765` or a bare port. Anything else (`0.0.0.0`, `::`,
+    `127.0.0.2`, a LAN address, another host name) raises ValueError. `localhost` binds `127.0.0.1`."""
     text = spec.strip()
     if text.isdigit():
         host, port_text = "127.0.0.1", text
@@ -470,11 +492,12 @@ class HttpProxy:
 
     def __init__(self, proxy: Proxy, host: str = "127.0.0.1", port: int = 0, *, token: str | None = None, path: str = "/mcp"):
         if not _is_loopback(host):
-            raise ValueError(f"refusing to listen on {host!r}: only loopback addresses are allowed")
+            raise ValueError(f"refusing to listen on {host!r}: only 127.0.0.1, ::1 or localhost are allowed")
+        host = "127.0.0.1" if host.lower() == "localhost" else host
         self.proxy = proxy
         self.token = token
         self.path = path
-        self.sessions: dict[str, None] = {}  # insertion-ordered
+        self.sessions: dict[str, str] = {}  # session id -> negotiated protocol version (insertion-ordered)
         self._lock = threading.Lock()
         handler = self._handler()
         server_class = type("_Http6", (_HttpServer,), {"address_family": socket.AF_INET6}) if ":" in host else _HttpServer
@@ -497,7 +520,8 @@ class HttpProxy:
         self.server.serve_forever()
 
     def close(self) -> None:
-        self.server.shutdown()
+        if self._thread is not None:  # shutdown() waits for a serve loop, so only stop one that runs
+            self.server.shutdown()
         self.server.server_close()
         if self._thread is not None:
             self._thread.join(timeout=5)
@@ -537,7 +561,7 @@ class HttpProxy:
                     self.reply(403, _error(None, INVALID_REQUEST, "forbidden Host"))
                     return False
                 origin = self.headers.get("Origin")
-                if origin and origin != "null" and not _is_loopback(urlsplit(origin).hostname or ""):
+                if origin is not None and not _origin_ok(origin.strip()):
                     self.reply(403, _error(None, INVALID_REQUEST, "forbidden Origin"))
                     return False
                 if outer.token is not None:
@@ -548,26 +572,42 @@ class HttpProxy:
                         return False
                 return True
 
-            def session_ok(self, payload: object) -> tuple[bool, str | None]:
-                """(ok, new session id). `initialize` opens a session; other requests must name a live one."""
-                initializing = isinstance(payload, dict) and payload.get("method") == "initialize"
-                if initializing:
-                    sid = secrets.token_hex(16)
-                    with outer._lock:
-                        outer.sessions[sid] = None
-                        while len(outer.sessions) > MAX_SESSIONS:  # clients that never DELETE: drop the oldest
-                            outer.sessions.pop(next(iter(outer.sessions)))
-                    return True, sid
+            def session(self, payload: object) -> tuple[bool, str | None]:
+                """(ok, session id) before dispatch: `initialize` (alone) opens a session; any other request must
+                name a live one. An `MCP-Protocol-Version` header must be supported and match the session's."""
+                header = self.headers.get("MCP-Protocol-Version")
+                if header is not None and header not in PROTOCOL_VERSIONS:
+                    self.reply(400, _error(None, INVALID_REQUEST, f"unsupported MCP-Protocol-Version {header!r} "
+                                                                  f"(supported: {', '.join(PROTOCOL_VERSIONS)})"))
+                    return False, None
+                if isinstance(payload, dict) and payload.get("method") == "initialize":
+                    return True, None
                 sid = self.headers.get("Mcp-Session-Id")
                 if not sid:
                     self.reply(400, _error(None, INVALID_REQUEST, "missing Mcp-Session-Id (send initialize first)"))
                     return False, None
                 with outer._lock:
-                    known = sid in outer.sessions
-                if not known:
+                    version = outer.sessions.get(sid)
+                if version is None:
                     self.reply(404, _error(None, INVALID_REQUEST, "unknown or expired session"))
                     return False, None
-                return True, None
+                if header is not None and header != version:
+                    self.reply(400, _error(None, INVALID_REQUEST, f"MCP-Protocol-Version {header!r} does not match "
+                                                                  f"the session's {version!r}"))
+                    return False, None
+                return True, sid
+
+            def open_session(self, response: object) -> str | None:
+                result = response.get("result") if isinstance(response, dict) else None
+                version = result.get("protocolVersion") if isinstance(result, dict) else None
+                if not isinstance(version, str):
+                    return None  # initialize failed: no session
+                sid = secrets.token_hex(16)
+                with outer._lock:
+                    outer.sessions[sid] = version
+                    while len(outer.sessions) > MAX_SESSIONS:  # clients that never DELETE: drop the oldest
+                        outer.sessions.pop(next(iter(outer.sessions)))
+                return sid
 
             def do_POST(self) -> None:
                 if not self.guard():
@@ -586,10 +626,11 @@ class HttpProxy:
                 except ValueError as exc:
                     self.reply(400, _error(None, PARSE_ERROR, f"parse error: {exc}"))
                     return
-                ok, new_sid = self.session_ok(payload)
+                ok, sid = self.session(payload)
                 if not ok:
                     return
                 response = outer.proxy.handle_payload(payload)
+                new_sid = self.open_session(response) if sid is None else None
                 headers = {"Mcp-Session-Id": new_sid} if new_sid else None
                 if response is None:
                     self.reply(202, None, headers)
@@ -605,7 +646,7 @@ class HttpProxy:
                     return
                 sid = self.headers.get("Mcp-Session-Id") or ""
                 with outer._lock:
-                    known = outer.sessions.pop(sid, 0) is None
+                    known = outer.sessions.pop(sid, None) is not None
                 self.reply(200 if known else 404, {} if known else _error(None, INVALID_REQUEST, "unknown session"))
 
         return Handler

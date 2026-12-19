@@ -41,6 +41,7 @@ from .config import Config, ConfigError, Profile, discover_profiles, load_config
 from .engine import (
     KEPT_PREFIXED_VARS,
     NESTED_SESSION_VARS,
+    PRIVATE_VARS,
     RESOURCE_TOOLS,
     SCRUBBED_PREFIXES,
     Answer,
@@ -76,7 +77,7 @@ __all__ = [
     "stop_daemon",
 ]
 
-PROTOCOL = 1
+PROTOCOL = 2  # 2: `exact` routing and the `resolve` method
 try:
     VERSION = importlib.metadata.version("claude-mcp-call")
 except importlib.metadata.PackageNotFoundError:
@@ -1056,18 +1057,18 @@ class Hub:
         finally:
             pool.release(slot)
 
-    def _knows(self, key: str, options: Options, profile: Profile) -> bool:
-        return self._view(options.mode, [profile]).name_for(key) is not None
+    def _knows(self, key: str, options: Options, profile: Profile, exact: bool = False) -> bool:
+        return self._view(options.mode, [profile]).name_for(key, exact) is not None
 
-    def _lookup(self, key: str, options: Options, profile: Profile) -> ServerEntry:
+    def _lookup(self, key: str, options: Options, profile: Profile, exact: bool = False) -> ServerEntry:
         """Resolve in one profile's own view. Before rejecting a server that is still connecting, or one that is
         unusable only because an expired failure report says so, give it another chance on a worker."""
         mode = options.mode
         view = self._view(mode, [profile])
         try:
-            return view.resolve(key, profile.name)
+            return view.resolve(key, profile.name, exact)
         except RegistryError:
-            name = view.name_for(key)
+            name = view.name_for(key, exact)
             if name is None:
                 raise
             status = next((e.status for e in view.entries() if e.name == name), "")
@@ -1078,9 +1079,9 @@ class Hub:
             else:
                 raise
         self._check_poison([profile], mode)
-        return self._view(mode, [profile]).resolve(key, profile.name)
+        return self._view(mode, [profile]).resolve(key, profile.name, exact)
 
-    def _resolve(self, key: str, options: Options) -> ServerEntry:
+    def _resolve(self, key: str, options: Options, exact: bool = False) -> ServerEntry:
         """The server entry for an alias, slug or name, resolved in each profile's own view (the same slugs that
         `servers()` lists). A given profile is used alone. Otherwise the default profile answers when the key names
         a usable server there, whatever other profiles were started; then the other profiles are started and the key
@@ -1088,15 +1089,15 @@ class Hub:
         if options.profile is not None:
             profile = self._profile(options.profile)
             self._discover([profile], options, strict=True)
-            return self._lookup(key, options, profile)
+            return self._lookup(key, options, profile, exact)
         profiles, default = self._routing()
         problems: list[str] = []
         if default is not None:
             self._discover([default], options, strict=True)
             try:
-                return self._lookup(key, options, default)
+                return self._lookup(key, options, default, exact)
             except RegistryError as exc:
-                if self._knows(key, options, default):
+                if self._knows(key, options, default, exact):
                     problems.append(str(exc))
         others = [p for p in profiles if p is not default]
         try:
@@ -1110,9 +1111,9 @@ class Hub:
         found: list[ServerEntry] = []
         for profile in up:
             try:
-                found.append(self._lookup(key, options, profile))
+                found.append(self._lookup(key, options, profile, exact))
             except RegistryError as exc:
-                if self._knows(key, options, profile):
+                if self._knows(key, options, profile, exact):
                     problems.append(str(exc))
         if len(found) == 1:
             return found[0]
@@ -1128,15 +1129,15 @@ class Hub:
         known = sorted({e.slug for p in profiles for e in self._view(options.mode, [p]).entries()} | set(self.config().aliases))
         raise RegistryError(f"unknown server {key!r} (servers: {', '.join(known) or 'none'})")
 
-    def _route(self, call: Call, options: Options) -> tuple[Profile, Call]:
+    def _route(self, call: Call, options: Options, exact: bool = False) -> tuple[Profile, Call]:
         """The profile and the exact call (real server name) for a call whose server is an alias, slug or name.
         A built-in call runs in the given or default profile; a resource call routes by its `server` input."""
         if call.server:
-            entry = self._resolve(call.server, options)
+            entry = self._resolve(call.server, options, exact)
             return entry.profile, Call(entry.name, call.tool, call.input)
         target = call.input.get("server") if call.tool in RESOURCE_TOOLS else None
         if isinstance(target, str) and target:
-            entry = self._resolve(target, options)
+            entry = self._resolve(target, options, exact)
             return entry.profile, Call("", call.tool, {**call.input, "server": entry.name})
         profile = self._profile(options.profile)
         self._discover([profile], options, strict=True)
@@ -1144,10 +1145,13 @@ class Hub:
 
     # -- calls --
 
-    def call_each(self, calls: Sequence[Call], options: Options, coalesce_ttl: float = 0.0) -> list[Answer | ToolFailed]:
+    def call_each(self, calls: Sequence[Call], options: Options, coalesce_ttl: float = 0.0, *,
+                  exact: bool = False) -> list[Answer | ToolFailed]:
         """Run `calls`: per profile, in parallel in one turn of one worker. A call that cannot be routed or fails
         gives a ToolFailed in its place. With `coalesce_ttl > 0` identical calls (same pool, server, tool and
-        input) share one upstream call while it runs, and a successful answer serves for `coalesce_ttl` seconds."""
+        input) share one upstream call while it runs, and a successful answer serves for `coalesce_ttl` seconds.
+        With `exact`, servers (and the `server` input of the resource tools) must be exact server names: no alias
+        or slug can reroute a call that was authorized for one server."""
         self._check_open()
         with self._lock:
             self.requests += 1
@@ -1158,7 +1162,7 @@ class Hub:
         routed: list[tuple[int, Profile, Call]] = []
         for index, c in enumerate(calls):
             try:
-                profile, real = self._route(c, options)
+                profile, real = self._route(c, options, exact)
             except (RegistryError, ConfigError) as exc:
                 out[index] = ToolFailed(c, str(exc))
                 continue
@@ -1278,6 +1282,11 @@ class Hub:
         # One view per profile: the slugs listed are the ones `_resolve` accepts for that profile.
         entries = [e for p in profiles for e in self._view(options.mode, [p]).entries()]
         return sorted(entries, key=lambda e: (e.slug, e.profile.name))
+
+    def resolve(self, key: str, options: Options, exact: bool = False) -> ServerEntry:
+        """The entry (exact server name, profile, tools) that an alias, slug or name routes to now."""
+        self._check_open()
+        return self._resolve(key, options, exact)
 
     def tools(self, key: str, options: Options) -> list[ToolSpec]:
         """Full tool schemas of one server, or of the enabled built-ins for `key == ""`."""
@@ -1446,7 +1455,8 @@ def daemon_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
     worker's, so the session that happened to start the daemon never routes anyone's profile."""
     source = os.environ if base is None else base
     return {k: v for k, v in source.items()
-            if k not in NESTED_SESSION_VARS and not (k.startswith(SCRUBBED_PREFIXES) and k not in KEPT_PREFIXED_VARS)}
+            if k not in NESTED_SESSION_VARS and k not in PRIVATE_VARS
+            and not (k.startswith(SCRUBBED_PREFIXES) and k not in KEPT_PREFIXED_VARS)}
 
 
 SPAWN_BOUND = 0  # the new daemon listens
@@ -1934,7 +1944,12 @@ class DaemonServer:
                 options = Options.from_json(params.get("options"))
                 calls = [decode_call(c) for c in _list(params.get("calls", []), "calls")]
                 ttl = _num(params.get("coalesce_ttl", 0.0), "coalesce_ttl")
-                return [encode_outcome(a) for a in hub.call_each(calls, options, ttl)]
+                exact = params.get("exact", False)
+                if not isinstance(exact, bool):
+                    raise ValueError("exact must be a boolean")
+                return [encode_outcome(a) for a in hub.call_each(calls, options, ttl, exact=exact)]
+            case "resolve":
+                return encode_entry(hub.resolve(_str(params.get("server"), "server"), Options.from_json(params.get("options"))))
             case "servers":
                 return [encode_entry(e) for e in hub.servers(Options.from_json(params.get("options")))]
             case "tools":

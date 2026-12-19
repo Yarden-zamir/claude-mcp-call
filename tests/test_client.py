@@ -116,6 +116,29 @@ def test_module_level_calls_use_the_default_client(home: Path, fake_claude: tupl
         assert isinstance(claude_mcp_call.call_each([Call("echo", "fail", {})])[0], ToolFailed)
 
 
+def test_exact_calls_never_follow_an_alias_or_slug(c: Client) -> None:
+    entry = c.resolve("echo-claudeai")
+    assert entry.name == "claude.ai Echo" and entry.slug == "echo-claudeai" and {s.name for s in entry.tools} == {"echo"}
+    assert c.resolve("echo").name == "echo"
+    assert c.call("claude.ai Echo", "echo", {"x": 1}, exact=True) == '{"x": 1}'
+    out = c.call_each([Call("echo-claudeai", "echo", {}), Call("", "ListMcpResourcesTool", {"server": "echo-claudeai"})],
+                      exact=True)
+    assert all(isinstance(o, ToolFailed) and "unknown server 'echo-claudeai'" in o.reason for o in out)
+    assert '"server": "echo"' in c.call("", "ListMcpResourcesTool", {"server": "echo"}, exact=True)
+
+
+def test_exact_binding_beats_a_config_alias(home: Path, fake_claude: tuple[str, ...], tmp_path: Path,
+                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    config = tmp_path / "config" / "claude-mcp-call" / "config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text('{"aliases": {"echo": "claude.ai Echo"}}')
+    with Client(daemon=False, claude=fake_claude, timeout=20, connect_timeout=10) as client:
+        assert client.resolve("echo").name == "claude.ai Echo"
+        failed = client.call_each([Call("echo", "whoami", {})])[0]
+        assert isinstance(failed, ToolFailed) and "'claude.ai Echo' has no tool 'whoami'" in failed.reason  # the alias
+        assert client.call("echo", "whoami", exact=True) == "default"  # the exact name reaches the server `echo`
+
+
 def test_public_exports() -> None:
     for name in ("Client", "Server", "Call", "Answer", "Image", "ToolSpec", "ServerInfo", "ToolFailed", "ModelWasCalled",
                  "call", "call_many", "call_each", "verify"):
