@@ -77,6 +77,24 @@ Temporary `XDG_CACHE_HOME`, default profile, real Claude Code, Slack plugin `sla
 - Concurrent creation of a custom socket folder is allowed; the resulting folder is checked.
 - A closed hub creates no pool, so no worker can start after `close()`.
 
+## Review round 3 changes
+
+- Keys resolve in one profile's own view: the default profile first, then the others, where the key must be usable
+  in exactly one. `servers()` lists each profile's own slugs, so a slug never changes meaning when another client
+  starts more profiles.
+- A custom socket's pid, log and start lock live under `sockets/<sha256 of the socket path>/` in the cache folder.
+  `shutdown` replies with the daemon's pid and pid file, which `stop_daemon` uses to confirm.
+- The negative cache remembers when a failure was first seen. A live report from a worker started after that is a
+  recovery, on any publication: older workers are outdated and their reports dropped. A live report from an older
+  worker changes nothing.
+- Retiring busy or booting workers still count toward `max_workers`.
+- Boot threads are tracked: a boot not yet started is cancelled at close, one in progress is drained, so
+  `Pool.close` returns only when no worker can still start. Worker construction is inside the failure path, and a
+  boot thread that cannot start rolls its slot back.
+- Launch failures (`claude` missing) are `WorkerError`s; discovery threads propagate unexpected failures after
+  joining, and when no profile at all could start, the startup error is raised instead of "unknown server".
+- An invalid config raises a new `ConfigError` on every access.
+
 ## For Slice 3 / 4
 
 - `OfferChanged` crosses the wire as its own class: surface it as retryable.

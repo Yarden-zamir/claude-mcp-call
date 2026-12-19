@@ -1110,10 +1110,13 @@ class Worker:
                     self._preexisting = frozenset(p.name for p in self._outputs.iterdir())
             # A new session makes every process the worker starts (Claude Code, its MCP servers, their helpers)
             # one process group that close() can end as a whole.
-            self._proc = subprocess.Popen(
-                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
-                cwd=workdir, env=child_env(self._server.url, self.config_dir, self._base_env), start_new_session=True,
-            )
+            try:
+                self._proc = subprocess.Popen(
+                    command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+                    cwd=workdir, env=child_env(self._server.url, self.config_dir, self._base_env), start_new_session=True,
+                )
+            except OSError as exc:
+                raise WorkerError(f"could not run Claude Code ({self.claude[0]}): {exc}") from exc
             self._readers = [threading.Thread(target=self._read_stdout, name="cmcp-stdout", daemon=True),
                              threading.Thread(target=self._read_stderr, name="cmcp-stderr", daemon=True)]
             for reader in self._readers:

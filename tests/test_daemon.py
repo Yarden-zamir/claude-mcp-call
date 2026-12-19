@@ -12,10 +12,22 @@ import time
 import traceback
 from collections.abc import Iterator
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
-from claude_mcp_call import Answer, Call, Client, DaemonError, ModelWasCalled, PoolSettings, ToolFailed, daemon, stop_daemon
+from claude_mcp_call import (
+    Answer,
+    Call,
+    Client,
+    DaemonError,
+    ModelWasCalled,
+    PoolSettings,
+    ToolFailed,
+    WorkerError,
+    daemon,
+    stop_daemon,
+)
 from claude_mcp_call.config import Profile
 from claude_mcp_call.daemon import (
     Coalescer,
@@ -937,3 +949,244 @@ def test_close_racing_routing_and_dispatch_leaves_no_worker(fake_claude: tuple[s
     with pytest.raises(DaemonError, match="closed"):
         hub.call_each([Call("echo", "echo", {})], options)
     assert hub.worker_count() == 0
+
+
+# --- review round 3 -------------------------------------------------------------------------------------
+
+
+def test_negative_recovery_needs_a_worker_started_after_the_failure() -> None:
+    neg = NegativeCache(60)
+    pool = ("/p", Mode())
+    old_worker = time.monotonic()
+    time.sleep(0.01)
+    neg.note(pool, [ServerInfo("x", "failed")], old_worker)
+    assert neg.note(pool, [ServerInfo("x", "connected")], old_worker) == set()  # connected before the failure
+    assert neg.denied(pool) == ("x",)
+    assert neg.note(pool, [ServerInfo("x", "connected")], time.monotonic()) == {"x"}  # a newer worker: recovered
+    assert neg.known(pool) == {}
+
+
+def test_default_profile_slugs_do_not_depend_on_other_clients(fake_claude: tuple[str, ...], sock: Path, home: Path,
+                                                             tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log = tmp_path / "exec.log"
+    monkeypatch.setenv("FAKE_EXEC_LOG", str(log))
+    (home / ".claude" / "fake.json").write_text(json.dumps({"extra": ["alpha"]}))
+    work = home / ".claude-work"
+    work.mkdir()
+    (work / "settings.json").write_text("{}")
+    (work / "fake.json").write_text(json.dumps({"extra": ["plugin:alpha:alpha"]}))
+    first, second = client(fake_claude), client(fake_claude)
+    try:
+        assert first["alpha"].hi(n=1) == '{"n": 1}'
+        listed = {(e.profile.name, e.name): e.slug for e in second.servers()}  # starts the work profile too
+        assert listed[("default", "alpha")] == "alpha" and listed[("work", "plugin:alpha:alpha")] == "alpha"
+        assert first["alpha"].hi(n=2) == '{"n": 2}'
+        wires = [line.split()[1] for line in log.read_text().splitlines()]
+        assert wires == ["mcp__alpha__hi", "mcp__alpha__hi"]  # the same server both times
+        assert second["plugin:alpha:alpha"].hi() == "{}"  # the other one stays reachable by its exact name
+    finally:
+        first.close()
+        second.close()
+
+
+def test_custom_socket_metadata_never_touches_sibling_files(fake_claude: tuple[str, ...], home: Path,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    root = Path(tempfile.mkdtemp(prefix="cmcp"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
+    folder = root / "jobs"
+    folder.mkdir(mode=0o700)
+    target = folder / "job.sock"
+    pid, log = folder / "job.pid", folder / "job.log"
+    pid.write_text("not ours\n")
+    log.write_bytes(b"L" * 1_000_001)
+    try:
+        with client(fake_claude, socket_path=target) as c:
+            assert c["echo"].echo(j=1) == '{"j": 1}'
+        assert stop_daemon(target) is True
+        assert pid.read_text() == "not ours\n" and log.read_bytes() == b"L" * 1_000_001
+        assert sorted(p.name for p in folder.iterdir()) == ["job.log", "job.pid"]
+        meta = daemon.meta_paths(target)
+        assert meta.pidfile.parent.parent == root / "cache" / "claude-mcp-call" / "sockets" and meta.log.exists()
+        assert stat.S_IMODE(meta.pidfile.parent.stat().st_mode) == 0o700
+    finally:
+        stop_daemon(target, timeout=5)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_recovery_seen_by_a_burst_worker_outdates_the_old_one(fake_claude: tuple[str, ...], home: Path, tmp_path: Path,
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    ok = tmp_path / "locked-ok"
+    monkeypatch.setenv("FAKE_LOCKED_OK_FILE", str(ok))
+    hub = Hub(settings=PoolSettings(negative_ttl=0.5, burst_after=0.2))
+    options = opts(fake_claude)
+    try:
+        assert isinstance(hub.call_each([Call("locked", "hi", {})], options)[0], ToolFailed)
+        ok.touch()
+        time.sleep(0.6)  # the deny period ends: new workers include `locked` again
+        thread = threading.Thread(target=hub.call_each, args=([Call("echo", "sleep", {"seconds": 1.5})], options))
+        thread.start()
+        wait_until(lambda: any(w["busy"] for w in pool_workers(hub.status())))
+        assert hub.call_each([Call("echo", "echo", {})], options) == ['{}']  # a burst worker sees `locked` connected
+        assert hub.call_each([Call("locked", "hi", {})], options) == ["{}"]
+        thread.join()  # the old worker ends its call: its stale needs-auth report must not come back
+        assert hub.status()["negative_cache"] == []
+        assert hub.call_each([Call("locked", "hi", {"n": 2})], options) == ['{"n": 2}']
+        assert all(not w["retiring"] for w in pool_workers(hub.status()))
+    finally:
+        hub.close()
+
+
+class _Stub:
+    """A stand-in Worker for pool tests."""
+
+    made: ClassVar[list[_Stub]] = []
+    closed: ClassVar[list[int]] = []
+
+    def __init__(self, **_: object) -> None:
+        self.n = len(_Stub.made) + 1
+        self.boot_seconds = 0.0
+        _Stub.made.append(self)
+
+    def start(self) -> _Stub:
+        return self
+
+    def alive(self) -> bool:
+        return True
+
+    def close(self) -> None:
+        _Stub.closed.append(self.n)
+
+
+@pytest.fixture
+def stub(monkeypatch: pytest.MonkeyPatch) -> type[_Stub]:
+    _Stub.made, _Stub.closed = [], []
+    monkeypatch.setattr(daemon, "Worker", _Stub)
+    return _Stub
+
+
+def stub_pool(tmp_path: Path, **settings: float) -> Pool:
+    return Pool(Profile("p", tmp_path, "config"), Mode(), Options(), settings=PoolSettings(**settings), base_deny=(),  # ty: ignore[invalid-argument-type]
+                negative=NegativeCache(60), generation=0, log=lambda _: None)
+
+
+def test_busy_retiring_workers_count_toward_capacity(stub: type[_Stub], tmp_path: Path) -> None:
+    pool = stub_pool(tmp_path, max_workers=2, burst_after=0.05)
+    a = pool.acquire()
+    b = pool.acquire()  # a burst worker
+    assert len(stub.made) == 2
+    assert pool.retire_older(time.monotonic()) == []  # both busy: they keep running until released
+    got: list[Slot] = []
+    thread = threading.Thread(target=lambda: got.append(pool.acquire()))
+    thread.start()
+    time.sleep(0.4)
+    assert len(stub.made) == 2 and pool.count() == 2 and not got  # at capacity: no third process
+    pool.release(a)  # the retired worker closes, which makes room
+    thread.join(timeout=5)
+    assert len(got) == 1 and len(stub.made) == 3 and stub.closed == [1] and pool.count() == 2
+    pool.release(b)
+    pool.close()
+
+
+def test_close_drains_a_boot_in_progress(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    events: list[str] = []
+    entered, go = threading.Event(), threading.Event()
+
+    class Paused:
+        def __init__(self, **_: object) -> None:
+            entered.set()
+            go.wait(5)
+            events.append("constructed")
+            self.boot_seconds = 0.0
+
+        def start(self) -> Paused:
+            events.append("start")
+            return self
+
+        def alive(self) -> bool:
+            return True
+
+        def close(self) -> None:
+            events.append("worker closed")
+
+    monkeypatch.setattr(daemon, "Worker", Paused)
+    pool = stub_pool(tmp_path)
+    def wait_for_worker() -> None:
+        with contextlib.suppress(WorkerError):
+            pool.acquire()  # fails once the pool closes
+
+    waiter = threading.Thread(target=wait_for_worker, daemon=True)
+    waiter.start()
+    assert entered.wait(5)
+    closer = threading.Thread(target=lambda: (pool.close(), events.append("pool closed")))
+    closer.start()
+    time.sleep(0.3)
+    assert "pool closed" not in events  # close waits for the boot
+    go.set()
+    closer.join(timeout=5)
+    assert events == ["constructed", "worker closed", "pool closed"]  # never started after close
+
+
+def test_construction_and_thread_failures_roll_the_slot_back(stub: type[_Stub], tmp_path: Path,
+                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = stub_pool(tmp_path)
+    fail = [True]
+    real_init = _Stub.__init__
+
+    def init(self: _Stub, **kwargs: object) -> None:
+        if fail[0]:
+            raise OSError("no such file: claude")
+        real_init(self, **kwargs)
+
+    monkeypatch.setattr(_Stub, "__init__", init)
+    with pytest.raises(WorkerError, match="could not start Claude Code: no such file"):
+        pool.acquire()
+    assert pool.count() == 0
+    fail[0] = False
+    slot = pool.acquire()  # a later acquire retries
+    assert slot.worker is not None
+    pool.release(slot)
+    pool.close()
+
+    class NoThreads(threading.Thread):
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    pool = stub_pool(tmp_path)
+    monkeypatch.setattr(daemon.threading, "Thread", NoThreads)
+    with pytest.raises(WorkerError, match="could not start a boot thread"):
+        pool.acquire()
+    assert pool.count() == 0
+
+
+def test_missing_claude_is_reported_not_unknown(isolated_home: Path, tmp_path: Path) -> None:
+    for name in ("a", "b"):
+        folder = isolated_home / f".claude-{name}"
+        folder.mkdir()
+        (folder / "settings.json").write_text("{}")
+    hub = Hub()
+    options = opts((str(tmp_path / "no-such-claude"),))
+    try:
+        with pytest.raises(WorkerError, match="could not run Claude Code"):
+            hub.servers(options)
+        with pytest.raises(WorkerError, match="could not run Claude Code"):
+            hub.call_each([Call("echo", "echo", {})], options)
+        assert hub.worker_count() == 0
+    finally:
+        hub.close()
+
+
+def test_invalid_config_raises_a_fresh_error_each_time(home: Path) -> None:
+    path = Path(os.environ["XDG_CONFIG_HOME"]) / "claude-mcp-call" / "config.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json")
+    hub = Hub()
+    try:
+        depths = []
+        for _ in range(6):
+            with pytest.raises(daemon.ConfigError, match="invalid JSON") as caught:
+                hub.servers(Options())
+            depths.append(len(traceback.extract_tb(caught.value.__traceback__)))
+        assert len(set(depths)) == 1
+        assert "invalid JSON" in str(hub.status()["config_error"])
+    finally:
+        hub.close()
