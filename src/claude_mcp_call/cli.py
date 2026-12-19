@@ -37,7 +37,7 @@ from typing import IO
 
 from .client import Client
 from .config import Config, ConfigError, discover_profiles, load_config, resolve_profile
-from .daemon import VERSION, DaemonConnection, DaemonError, daemon_env, default_socket_path, stop_daemon
+from .daemon import VERSION, DaemonConnection, DaemonError, daemon_env, default_socket_path, discovery_env, stop_daemon
 from .engine import RESOURCE_TOOLS, Answer, Call, ModelWasCalled, OfferChanged, ToolFailed, ToolSpec, WorkerError, sanitize_name
 from .policy import ReadOnlyPolicy
 from .proxy import HttpProxy, Proxy, parse_bind, parse_resource_list, serve_stdio, warm
@@ -49,6 +49,7 @@ from .verify import VerifyFailed, verify
 __all__ = ["COMMANDS", "Command", "Context", "UsageError", "command", "main", "parse_tool_args"]
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
+EXIT_PARTIAL = 4  # the call ran (do not repeat it), but a local step after it failed: saving images
 FAILURES = (ToolFailed, RegistryError, WorkerError, DaemonError, ConfigError, ModelWasCalled, VerifyFailed, OSError)
 
 
@@ -244,21 +245,28 @@ def _pretty(text: str) -> str:
     return text
 
 
-def save_images(answer: Answer, folder: str, stem: str) -> list[Path]:
-    target = Path(folder).expanduser()
-    target.mkdir(parents=True, exist_ok=True)
-    paths = []
-    base = re.sub(r"[^A-Za-z0-9_.-]+", "-", stem).strip("-") or "image"
-    for index, image in enumerate(answer.images, 1):
-        ext = mimetypes.guess_extension(image.media_type) or ".bin"
-        path = target / f"{base}-{index}{ext}"
-        n = 2
-        while path.exists():
-            path = target / f"{base}-{index}-{n}{ext}"
-            n += 1
-        path.write_bytes(image.data)
-        paths.append(path)
-    return paths
+def save_images(answer: Answer, folder: str | None, stem: str) -> tuple[list[Path], str | None]:
+    """Write the answer's images to `folder`: (paths written, None) or, when the folder or a file cannot be written,
+    (the paths written before that, the local error). The call itself already ran either way."""
+    paths: list[Path] = []
+    if not folder or not answer.images:
+        return paths, None
+    try:
+        target = Path(folder).expanduser()
+        target.mkdir(parents=True, exist_ok=True)
+        base = re.sub(r"[^A-Za-z0-9_.-]+", "-", stem).strip("-") or "image"
+        for index, image in enumerate(answer.images, 1):
+            ext = mimetypes.guess_extension(image.media_type) or ".bin"
+            path = target / f"{base}-{index}{ext}"
+            n = 2
+            while path.exists():
+                path = target / f"{base}-{index}-{n}{ext}"
+                n += 1
+            path.write_bytes(image.data)
+            paths.append(path)
+    except OSError as exc:
+        return paths, f"could not save images to {folder}: {exc}"
+    return paths, None
 
 
 def _images_json(answer: Answer, saved: Sequence[Path]) -> list[dict[str, object]]:
@@ -274,11 +282,12 @@ def _images_json(answer: Answer, saved: Sequence[Path]) -> list[dict[str, object
 
 
 def render_answer(ctx: Context, answer: Answer, meta: Mapping[str, object]) -> int:
-    folder = ctx.args.save_images
-    saved = save_images(answer, folder, str(meta.get("tool") or "image")) if folder and answer.images else []
+    saved, save_error = save_images(answer, ctx.args.save_images, str(meta.get("tool") or "image"))
+    code = EXIT_PARTIAL if save_error else EXIT_OK
     if ctx.json:
-        ctx.emit_json({"ok": True, "text": str(answer), "images": _images_json(answer, saved), "meta": dict(meta)})
-        return EXIT_OK
+        envelope = {"ok": True, "text": str(answer), "images": _images_json(answer, saved), "meta": dict(meta)}
+        ctx.emit_json(envelope | ({"save_error": save_error} if save_error else {}))
+        return code
     if ctx.tty:
         ctx.print(_pretty(str(answer)).rstrip("\n"))
     else:
@@ -286,10 +295,12 @@ def render_answer(ctx: Context, answer: Answer, meta: Mapping[str, object]) -> i
         ctx.out.flush()
     for path in saved:
         ctx.note(f"saved image: {path}")
-    if answer.images and not saved:
+    if save_error:
+        ctx.note(f"error: the call ran, but {save_error}")
+    elif answer.images and not saved:
         sizes = ", ".join(f"{i.media_type} {len(i.data)} bytes" for i in answer.images)
         ctx.note(f"{len(answer.images)} image(s) not shown ({sizes}); use --save-images DIR or --json")
-    return EXIT_OK
+    return code
 
 
 def render_failure(ctx: Context, exc: BaseException, meta: Mapping[str, object] | None = None) -> int:
@@ -329,6 +340,17 @@ def _call(client: Client, call: Call) -> Answer:
         return client.call(call.server, call.tool, call.input, exact=True, profile=call.profile)
 
 
+_STRING = {"type": "string"}
+RESOURCE_SPECS: dict[str, ToolSpec] = {
+    "ListMcpResourcesTool": ToolSpec("", "ListMcpResourcesTool", "ListMcpResourcesTool",
+                                     "List the resources of MCP servers (one server with `server`).",
+                                     {"type": "object", "properties": {"server": _STRING}}),
+    "ReadMcpResourceTool": ToolSpec("", "ReadMcpResourceTool", "ReadMcpResourceTool", "Read one resource of an MCP server.",
+                                    {"type": "object", "properties": {"server": _STRING, "uri": _STRING},
+                                     "required": ["server", "uri"]}),
+}
+
+
 class Resolver:
     """Resolves server keys to exact server entries once per command (a batch shares one per key)."""
 
@@ -342,8 +364,12 @@ class Resolver:
             self._entries[key] = self.client.resolve(key)
         return self._entries[key]
 
-    def target(self, key: str, tool: str) -> tuple[str, ToolSpec]:
-        """(exact server name, canonical spec) of `tool` on server `key`; key `""` is a built-in."""
+    def target(self, key: str, tool: str, *, live: bool = False) -> tuple[str, ToolSpec]:
+        """(exact server name, canonical spec) of `tool` on server `key`; key `""` is a built-in. The MCP resource
+        tools, which Claude Code always offers, use their known spec unless `live`: their call routes by its
+        `server` input, so no default-profile worker is needed to look them up."""
+        if not key and tool in RESOURCE_SPECS and not live:
+            return "", RESOURCE_SPECS[tool]
         if key:
             entry = self.entry(key)
             for spec in entry.tools:
@@ -508,7 +534,13 @@ def cmd_help(ctx: Context, ns: argparse.Namespace) -> int:
         ctx.print(overview())
         return EXIT_OK if not ns.server else EXIT_USAGE
     server = "" if ns.server == "builtin" else ns.server
-    full, spec = Resolver(ctx.client(builtin=() if server else (ns.tool,))).target(server, ns.tool)
+    resolver = Resolver(ctx.client(builtin=() if server else (ns.tool,)))
+    try:
+        full, spec = resolver.target(server, ns.tool, live=True)
+    except FAILURES:
+        if server or ns.tool not in RESOURCE_SPECS:
+            raise
+        full, spec = resolver.target(server, ns.tool)  # no default profile to ask: the known spec
     verdict = ctx.policy(enabled=True).classify(spec.name, [server, full] if server else [])
     schema = spec.input_schema
     if ctx.json:
@@ -683,14 +715,16 @@ def cmd_batch(ctx: Context, ns: argparse.Namespace) -> int:
             if isinstance(outcome, ToolFailed):
                 results[i] |= {"ok": False, "error": outcome.reason, "type": type(outcome).__name__}
             else:
-                folder = ctx.args.save_images
-                saved = save_images(outcome, folder, call.tool) if folder and outcome.images else []
+                saved, save_error = save_images(outcome, ctx.args.save_images, call.tool)
                 results[i] |= {"ok": True, "text": str(outcome), "images": _images_json(outcome, saved)}
-    failed = 0
+                if save_error:  # the call ran: the row stays ok; images not saved come back inline
+                    results[i]["save_error"] = save_error
+    failed = partial = 0
     for i, _ in lines:
         failed += not results[i].get("ok")
+        partial += "save_error" in results[i]
         ctx.print(json.dumps(results[i], ensure_ascii=False))
-    return EXIT_FAIL if failed else EXIT_OK
+    return EXIT_FAIL if failed else EXIT_PARTIAL if partial else EXIT_OK
 
 
 def _mcp_args(p: argparse.ArgumentParser) -> None:
@@ -834,7 +868,7 @@ def cmd_doctor(ctx: Context, ns: argparse.Namespace) -> int:
     except ConfigError as exc:
         check("config", False, str(exc))
     try:
-        profiles = discover_profiles(config)
+        profiles = discover_profiles(config, discovery_env())  # as the daemon sees them: no inherited CLAUDE_CONFIG_DIR
         check("profiles", bool(profiles), ", ".join(f"{p.name} ({p.path})" for p in profiles) or "none found (~/.claude)")
         if ctx.args.profile:
             chosen = resolve_profile(ctx.args.profile, profiles, config)
@@ -922,7 +956,7 @@ def run_verify(ctx: Context, rest: Sequence[str]) -> int:
         # The client's profile choice: --profile, else the configured default_profile, else ~/.claude.
         config_dir = None
         if ctx.args.profile or config.default_profile:
-            config_dir = resolve_profile(ctx.args.profile, discover_profiles(config), config).config_dir
+            config_dir = resolve_profile(ctx.args.profile, discover_profiles(config, discovery_env()), config).config_dir
         verify(probe, config_dir=config_dir, deny=ctx.args.deny, connect_timeout=ctx.args.connect_timeout,
                claude=claude_command(), say=ctx.print, config=config, policy=ctx.policy())
     except FAILURES as exc:

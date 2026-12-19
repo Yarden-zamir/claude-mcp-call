@@ -29,6 +29,7 @@ from .daemon import (
     decode_spec,
     default_socket_path,
     encode_call,
+    normalize_profile,
 )
 from .engine import Answer, Call, ToolFailed, ToolInput, ToolSpec
 from .registry import ServerEntry
@@ -103,7 +104,7 @@ class Client:
         """Run `calls` in parallel (one turn per profile). A failed call gives a ToolFailed in its place. With
         `exact`, each server (and a resource tool's `server` input) must be an exact server name, never an alias or
         slug, so a call authorized for one server cannot be rerouted to another."""
-        calls = [Call(c.server, c.tool, dict(c.input), None if c.profile is None else os.fspath(c.profile)) for c in calls]
+        calls = [Call(c.server, c.tool, dict(c.input), normalize_profile(c.profile)) for c in calls]
         if not calls:
             return []
         ttl = self._ttl(coalesce_ttl)

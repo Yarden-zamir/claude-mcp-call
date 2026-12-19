@@ -139,6 +139,16 @@ def test_exact_binding_beats_a_config_alias(home: Path, fake_claude: tuple[str, 
         assert client.call("echo", "whoami", exact=True) == "default"  # the exact name reaches the server `echo`
 
 
+def test_a_relative_call_profile_works_in_both_modes(c: Client, home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work = home / ".claude-work"
+    work.mkdir()
+    (work / "settings.json").write_text("{}")
+    monkeypatch.chdir(home)
+    out = c.call_each([Call("echo", "whoami", {}, "./.claude-work"), Call("echo", "whoami", {}, str(work))])
+    assert out == [str(work.resolve()), str(work.resolve())]
+    assert c.call("echo", "whoami", profile="./.claude-work", exact=True) == str(work.resolve())
+
+
 def test_public_exports() -> None:
     for name in ("Client", "Server", "Call", "Answer", "Image", "ToolSpec", "ServerInfo", "ToolFailed", "ModelWasCalled",
                  "call", "call_many", "call_each", "verify"):

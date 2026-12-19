@@ -14,7 +14,10 @@ from collections.abc import Iterable
 from .engine import ToolSpec
 from .schema import is_identifier, param_order, properties, py_type
 
-__all__ = ["class_name", "emit_pyi"]
+__all__ = ["SERVER_ATTRIBUTES", "class_name", "emit_pyi"]
+
+# `Server` attributes that shadow tool names (`srv.tools()` lists schemas); such tools are reached as srv["tools"](...).
+SERVER_ATTRIBUTES = frozenset({"call", "client", "name", "read_resource", "resources", "run", "schema", "tools"})
 
 
 def class_name(key: str) -> str:
@@ -77,7 +80,7 @@ def emit_pyi(key: str, specs: Iterable[ToolSpec], *, server: str = "") -> str:
         f"class {cls}(Protocol):",
         _doc(f"Tools of {full}.", "    ").rstrip("\n"),
     ]
-    skipped = [s.name for s in specs if not is_identifier(s.name)]
+    skipped = [s.name for s in specs if not is_identifier(s.name) or s.name in SERVER_ATTRIBUTES or s.name.startswith("_")]
     for spec in specs:
         if spec.name in skipped:
             continue
@@ -85,7 +88,8 @@ def emit_pyi(key: str, specs: Iterable[ToolSpec], *, server: str = "") -> str:
         out.append(_method(spec).rstrip("\n"))
     if skipped:
         out.append("")
-        out.append(f"    # Not Python identifiers (call them as srv[name](...)): {', '.join(skipped)}")
+        out.append(f"    # Not methods: not Python identifiers, or taken by `Server` attributes (call them as srv[name](...)): "
+                   f"{', '.join(skipped)}")
     if not any(s.name not in skipped for s in specs):
         out.append("    ...")
     return "\n".join(out) + "\n"

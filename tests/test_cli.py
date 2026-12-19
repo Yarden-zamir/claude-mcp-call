@@ -217,7 +217,7 @@ def test_emit_pyi_types() -> None:
     assert "def weird_params(self, input: Mapping[str, Any] | None = None, /, **kwargs: Any) -> Answer:" in text
     assert "def bare(self) -> Answer:" in text
     assert "channel_id: The channel. Second line." in text
-    assert "# Not Python identifiers (call them as srv[name](...)): odd-name" in text
+    assert "(call them as srv[name](...)): odd-name" in text
     assert str(ast.get_docstring(methods["read_channel"])).startswith('Read a channel. Has """quotes""" and \\ slashes.')
     assert class_name("365") == "Server365" and class_name("microsoft-365") == "Microsoft365"
     exec(compile(emit_pyi("empty", []), "empty.pyi", "exec"), {})
@@ -419,9 +419,12 @@ def test_proxy_calls_stay_in_their_profile(two_profiles: Path, fake_claude: tupl
 
 def test_read_only_resource_tools_need_a_server(home: Path, tmp_path: Path) -> None:
     write_config(tmp_path, {"read_only": {"deny": ["echo/ListMcpResourcesTool"]}})
-    for argv in (("builtin", "ListMcpResourcesTool"), ("builtin", "ReadMcpResourceTool", "uri=file:///a")):
-        run = cmcp("--read-only", *argv)
-        assert run.code == 1 and "needs a server input" in run.err, argv
+    run = cmcp("--read-only", "builtin", "ListMcpResourcesTool")
+    assert run.code == 1 and "needs a server input" in run.err
+    run = cmcp("--read-only", "builtin", "ReadMcpResourceTool", "uri=file:///a")  # its schema requires server
+    assert run.code == 2 and "missing required parameter(s): server" in run.err
+    row = json.loads(cmcp("--read-only", "batch", stdin=json.dumps({"tool": "ReadMcpResourceTool", "input": {"uri": "file:///a"}})).out)
+    assert row["ok"] is False and "needs a server input" in row["error"]
     row = json.loads(cmcp("--read-only", "batch", stdin=json.dumps({"tool": "ListMcpResourcesTool"})).out)
     assert row["ok"] is False and "needs a server input" in row["error"]
     assert '"server": "echo"' in cmcp("builtin", "ListMcpResourcesTool").out  # without --read-only: unscoped
@@ -475,3 +478,98 @@ def test_verify_resolves_aliases_before_the_policy(home: Path, tmp_path: Path) -
     assert "echo/echo" in run.out
     empty = cmcp("--verify", "", "ListMcpResourcesTool", '{"server": "echo"}')
     assert empty.code == 2 and "needs an MCP server" in empty.err
+
+
+def test_verify_refuses_an_unresolved_alias(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write_config(tmp_path, {"aliases": {"echo": "missing"}})
+    log = tmp_path / "exec.log"
+    monkeypatch.setenv("FAKE_EXEC_LOG", str(log))
+    direct = cmcp("--read-only", "echo", "whoami")
+    assert direct.code == 1
+    for argv in (("--read-only", "--verify", "echo", "whoami"), ("--verify", "echo", "whoami")):
+        run = cmcp(*argv)
+        assert run.code == 1 and "probe server 'echo' does not resolve" in run.err and "4. ok probe" not in run.out, argv
+    write_config(tmp_path, {})
+    missing_tool = cmcp("--verify", "echo", "nope")
+    assert missing_tool.code == 1 and "has no tool 'nope'" in missing_tool.err
+    assert executed(log) == []
+
+
+def test_verify_and_doctor_ignore_an_inherited_config_dir(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    parent = (tmp_path / "elsewhere" / ".claude-parent").resolve()
+    parent.mkdir(parents=True)
+    (parent / "settings.json").write_text("{}")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(parent))  # a parent Claude Code session
+    write_config(tmp_path, {"default_profile": "parent"})
+    call = cmcp("echo", "whoami")
+    assert call.code == 1 and "unknown profile 'parent'" in call.err
+    run = cmcp("--verify", "echo", "whoami")
+    assert run.code == 1 and "unknown profile 'parent'" in run.err and run.out == ""
+    doctor = cmcp("--json", "doctor").json()
+    assert "parent" not in next(c for c in doctor["checks"] if c["check"] == "profiles")["detail"]
+    write_config(tmp_path, {})
+    explicit = cmcp("--verify", "--profile", str(parent), "echo", "whoami")  # an explicit path still works
+    assert explicit.code == 0, explicit.err
+    assert f"echo/whoami {len(str(parent))} chars" in explicit.out
+
+
+@pytest.fixture
+def work_only(isolated_home: Path, fake_claude: tuple[str, ...], monkeypatch: pytest.MonkeyPatch) -> Path:
+    """No ~/.claude at all: only ~/.claude-work."""
+    monkeypatch.setenv("CMCP_CLAUDE", " ".join(fake_claude))
+    work = isolated_home / ".claude-work"
+    work.mkdir()
+    (work / "settings.json").write_text("{}")
+    return work.resolve()
+
+
+def test_scoped_resources_need_no_default_profile(work_only: Path) -> None:
+    assert cmcp("echo", "whoami").out == str(work_only)
+    assert json.loads(cmcp("resources", "echo").out) == [{"uri": "file:///a", "server": "echo"}]
+    assert "resource body" in cmcp("resource", "echo", "file:///a").out
+    merged = cmcp("--read-only", "--json", "resources")
+    assert merged.code == 0, merged.err
+    assert {"uri": "file:///a", "server": "echo"} in json.loads(merged.json()["text"])
+    assert json.loads(cmcp("builtin", "ListMcpResourcesTool", "server=echo").out)[0]["server"] == "echo"
+    assert "server  string" in cmcp("help", "builtin", "ListMcpResourcesTool", tty=True).out  # the known spec
+
+
+def batch_rows(*rows: dict[str, object], daemon: bool = False, extra: Sequence[str] = ()) -> tuple[int, list[Any]]:
+    run = cmcp(*extra, "batch", stdin="\n".join(map(json.dumps, rows)), daemon=daemon)
+    return run.code, [json.loads(line) for line in run.out.splitlines()]
+
+
+def test_a_failing_profile_group_keeps_the_other_group(two_profiles: Path) -> None:
+    code, out = batch_rows({"server": "echo-user", "tool": "turnfail"}, {"server": "echo", "tool": "whoami"})
+    assert out[1] == {"line": 2, "ok": True, "text": "default", "images": []}
+    assert out[0]["ok"] is False and "WorkerError" in out[0]["error"]
+    assert code == 1
+
+
+def test_a_failing_profile_group_keeps_the_other_group_through_the_daemon(two_profiles: Path, daemon_home: Path) -> None:
+    _, out = batch_rows({"server": "echo-user", "tool": "turnfail"}, {"server": "echo", "tool": "whoami"}, daemon=True)
+    assert out[1]["ok"] is True and out[1]["text"] == "default"
+    assert out[0]["ok"] is False and "WorkerError" in out[0]["error"]
+
+
+def test_image_save_failures_keep_results(home: Path, tmp_path: Path) -> None:
+    blocker = tmp_path / "not-a-folder"
+    blocker.write_text("x")
+    code, out = batch_rows({"server": "echo", "tool": "echo", "input": {"a": 1}}, {"server": "echo", "tool": "image"},
+                           extra=("--save-images", str(blocker)))
+    assert code == 4 and len(out) == 2
+    assert out[0] == {"line": 1, "ok": True, "text": '{"a": 1}', "images": []}
+    assert out[1]["ok"] is True and "could not save images" in out[1]["save_error"]
+    assert out[1]["images"] == [{"media_type": "image/png", "bytes": 5, "data": base64.b64encode(b"LOSSY").decode()}]
+    direct = cmcp("--save-images", str(blocker), "echo", "image")
+    assert direct.code == 4 and "the call ran, but could not save images" in direct.err
+    envelope = cmcp("--json", "--save-images", str(blocker), "echo", "image").json()
+    assert envelope["ok"] is True and "could not save images" in envelope["save_error"] and envelope["images"][0]["data"]
+
+
+def test_emit_pyi_skips_server_attributes() -> None:
+    specs = [ToolSpec("s", n, "w", "", {}) for n in ("tools", "schema", "call", "_private", "get_page")]
+    text = emit_pyi("s", specs)
+    cls = next(n for n in ast.parse(text).body if isinstance(n, ast.ClassDef))
+    assert [m.name for m in cls.body if isinstance(m, ast.FunctionDef)] == ["get_page"]
+    assert "srv[name](...)): _private, call, schema, tools" in text

@@ -38,7 +38,7 @@ from .engine import (
     settings_env,
 )
 from .policy import ReadOnlyPolicy
-from .registry import Registry
+from .registry import Registry, RegistryError
 
 __all__ = ["VerifyFailed", "VerifyReport", "main", "verify"]
 
@@ -121,10 +121,15 @@ def _require_zero(worker: Worker, trap: _Trap) -> None:
 
 def probe_server(key: str, infos: Sequence[ServerInfo], config: Config | None = None, profile_dir: Path | None = None) -> str:
     """The exact server name for a probe given as an alias, an advertised slug (collision suffixes included, as
-    `cmcp ls` shows them) or a name, resolved by the registry exactly as a client resolves it."""
+    `cmcp ls` shows them) or a name, resolved by the registry exactly as a client resolves it. A key that resolves
+    to nothing usable (an alias whose target is missing, an unknown or unconnected server) raises VerifyFailed:
+    it never falls back to a server whose name happens to equal the key."""
     registry = Registry(config)
     registry.add(Profile("verify", profile_dir or (Path.home() / ".claude"), "verify"), infos)
-    return registry.name_for(key) or key
+    try:
+        return registry.resolve(key).name
+    except RegistryError as exc:
+        raise VerifyFailed(f"probe server {key!r} does not resolve: {exc}") from None
 
 
 def verify(probe: Call | None = None, *, config_dir: str | os.PathLike[str] | None = None, deny: Sequence[str] = (),
@@ -205,7 +210,10 @@ def verify(probe: Call | None = None, *, config_dir: str | os.PathLike[str] | No
                 key = probe.server
                 name = probe_server(key, worker.servers(), config, profile)
                 spec = worker.schema(name, probe.tool)
-                tool = spec.name if spec is not None else probe.tool
+                if spec is None:
+                    names = ", ".join(s.name for s in worker.tool_specs(name)[:25]) or "none"
+                    raise VerifyFailed(f"probe server {name!r} has no tool {probe.tool!r} (tools: {names})")
+                tool = spec.name
                 if not (verdict := policy.classify(tool, [key, name])):  # the resolved identity, before it runs
                     raise VerifyFailed(f"probe {name}/{tool} is blocked by --read-only ({verdict.reason})")
                 probe = Call(name, tool, probe.input)

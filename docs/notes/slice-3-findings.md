@@ -92,3 +92,26 @@ Temporary `XDG_CACHE_HOME` (own daemon), default profile, real Claude Code, Slac
   and `Origin` exactly `http(s)://<that>[:port]`: user info, paths, queries, fragments and suffixes are 403. `DELETE`
   shares the session and `MCP-Protocol-Version` checks, so a bad header is 400 and the session stays. `close()`
   shuts down every accepted keep-alive connection, and requests that arrive while closing get 503.
+
+## Review round 3 changes
+
+- **`--verify` probe resolution** uses `Registry.resolve`: an alias whose target is missing, or an unknown or
+  unconnected server, fails verification before any resource listing or probe; a missing tool fails too. It never
+  falls back to a server whose name equals the key.
+- **Profile discovery** in `--verify` and `doctor` uses `daemon.discovery_env()` (no inherited
+  `CLAUDE_CONFIG_DIR`), as the hub does; `--profile <path>` still works.
+- **Per-call profiles** are normalized with `daemon.normalize_profile` (the helper behind `Options.make`) before
+  they cross the wire, so `Call(..., profile="./p")` means the caller's folder in daemon mode too.
+- **Resource tools** use their known spec (`cli.RESOURCE_SPECS`) instead of a built-in lookup on the default
+  profile, so scoped `resources`, `resource` and `--read-only resources` work with only `~/.claude-work`. `help`
+  asks the live spec first.
+- **Group failures:** `Hub.call_each` keeps finished groups. When some calls of a request finished (or were refused
+  while routing), a failing group's calls become `ToolFailed("<Error>: ...")`; a request where nothing finished
+  still raises, and `ModelWasCalled` (and interrupts) always raise.
+- **Image saving** never hides results: `save_images` returns the local error, the row or envelope stays `ok` with
+  `save_error` and inline image data, and the exit code is 4 ("ran; do not repeat").
+- **HTTP:** every early rejection (path, shutdown, Host, Origin, token, bad length) replies `Connection: close` and
+  closes, because the body was never read.
+- `emit-pyi` leaves tools named like `Server` attributes (`tools`, `schema`, `call`, ...) or starting with `_` out
+  of the methods (reach them as `srv["tools"](...)`); help and stubs render union members one by one
+  (`Literal['asc', 'desc'] | None`).

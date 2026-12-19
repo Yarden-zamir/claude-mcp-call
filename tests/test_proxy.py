@@ -429,6 +429,29 @@ def test_close_ends_persistent_connections() -> None:
         http.client.HTTPConnection("127.0.0.1", server.port, timeout=5).request("GET", "/mcp")
 
 
+def test_rejected_post_closes_its_connection() -> None:
+    server = HttpProxy(Proxy(StubBackend(), only=["chat"]), "127.0.0.1", 0, token="s3cret").start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        conn.request("POST", "/mcp", body, {"Content-Type": "application/json"})  # no token: rejected unread
+        first = conn.getresponse()
+        first.read()
+        assert first.status == 401 and first.getheader("Connection") == "close" and first.will_close
+        conn.request("POST", "/mcp", body, {"Content-Type": "application/json", "Authorization": "Bearer s3cret"})
+        second = conn.getresponse()  # a fresh connection: never parsed out of the first body
+        assert second.status == 200 and second.getheader("Content-Type") == "application/json"
+        assert json.loads(second.read())["result"]["serverInfo"]["name"] == "claude-mcp-call"
+        for headers in ({"Host": "evil.example"}, {"Origin": "null"}):
+            conn.request("POST", "/mcp", body, {"Content-Type": "application/json", "Authorization": "Bearer s3cret", **headers})
+            rejected = conn.getresponse()
+            rejected.read()
+            assert rejected.status == 403 and rejected.will_close
+        conn.close()
+    finally:
+        server.close()
+
+
 def test_http_bearer_token() -> None:
     server = HttpProxy(Proxy(StubBackend(), only=["chat"]), "127.0.0.1", 0, token="s3cret").start()
     try:

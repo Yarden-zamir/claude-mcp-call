@@ -598,26 +598,30 @@ class HttpProxy:
                 except OSError:
                     self.close_connection = True
 
+            def reject(self, code: int, body: object, headers: Mapping[str, str] | None = None) -> None:
+                self.close_connection = True
+                self.reply(code, body, {**(headers or {}), "Connection": "close"})
+
             def guard(self) -> bool:
-                """Path, Host, Origin and token checks; False after an error reply."""
+                """Path, Host, Origin and token checks; False after an error reply. A rejected request's body is never
+                read, so the reply closes the connection: the next request can never be parsed out of that body."""
                 if urlsplit(self.path).path.rstrip("/") != outer.path.rstrip("/"):
-                    self.reply(404, _error(None, INVALID_REQUEST, "not found"))
+                    self.reject(404, _error(None, INVALID_REQUEST, "not found"))
                     return False
                 if outer.server.closed:
-                    self.close_connection = True
-                    self.reply(503, _error(None, INTERNAL_ERROR, "shutting down"))
+                    self.reject(503, _error(None, INTERNAL_ERROR, "shutting down"))
                     return False
                 if not _host_ok((self.headers.get("Host") or "").strip()):
-                    self.reply(403, _error(None, INVALID_REQUEST, "forbidden Host"))
+                    self.reject(403, _error(None, INVALID_REQUEST, "forbidden Host"))
                     return False
                 origin = self.headers.get("Origin")
                 if origin is not None and not _origin_ok(origin.strip()):
-                    self.reply(403, _error(None, INVALID_REQUEST, "forbidden Origin"))
+                    self.reject(403, _error(None, INVALID_REQUEST, "forbidden Origin"))
                     return False
                 if outer.token is not None:
                     given = self.headers.get("Authorization") or ""
                     if not secrets.compare_digest(given.encode(), f"Bearer {outer.token}".encode()):
-                        self.reply(401, _error(None, INVALID_REQUEST, "missing or wrong bearer token"),
+                        self.reject(401, _error(None, INVALID_REQUEST, "missing or wrong bearer token"),
                                    {"WWW-Authenticate": "Bearer"})
                         return False
                 return True
@@ -679,8 +683,7 @@ class HttpProxy:
                 except ValueError:
                     length = -1
                 if length < 0 or length > MAX_BODY:
-                    self.close_connection = True
-                    self.reply(413 if length > MAX_BODY else 411, _error(None, INVALID_REQUEST, "bad Content-Length"))
+                    self.reject(413 if length > MAX_BODY else 411, _error(None, INVALID_REQUEST, "bad Content-Length"))
                     return
                 raw = self.rfile.read(length)
                 try:

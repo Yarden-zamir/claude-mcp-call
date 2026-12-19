@@ -113,4 +113,9 @@ def test_schema_helpers() -> None:
     assert py_type({"type": "object"}) == "dict[str, Any]"
     assert py_type({"enum": ["a", None]}) == "Literal['a'] | None"
     assert py_type({}) == "Any"
+    either = {"anyOf": [{"type": "string", "enum": ["asc", "desc"]}, {"type": "null"}]}
+    assert py_type(either) == "Literal['asc', 'desc'] | None"
+    assert describe_type(either) == '"asc" | "desc" | null'
+    assert py_type({"anyOf": [{"type": "integer"}, {}]}) == "Any"
+    assert py_type({"oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string"}]}) == "list[str] | str"
     json.dumps(SCHEMA)  # the fixture stays JSON

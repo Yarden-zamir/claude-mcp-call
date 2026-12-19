@@ -43,7 +43,9 @@ cmcp --verify [server tool ['{json}']]           # prove that no model runs (sam
   A missing required parameter or a bad value fails before the call, with the expected type.
 - Output: readable on a terminal (JSON pretty-printed), the raw tool text when piped, `--json` for an envelope
   `{ok, text, images, meta}`. `--save-images DIR` writes returned images losslessly. Exit codes: 0 ok, 1 the call
-  failed (`error: ...` on stderr), 2 usage. `batch` exits 1 when any line failed.
+  failed (`error: ...` on stderr), 2 usage, 4 the call ran but saving its images failed (do not repeat it; the
+  images come back inline with `--json`). `batch` exits 1 when any line failed (each line says why; lines that ran
+  keep their results, also when another profile's worker failed), else 4 when a line has a `save_error`.
 - Global options go anywhere on the line: `--profile NAME|DIR`, `--cwd DIR`, `--chrome`, `--builtin TOOLS`,
   `--deny SERVER`, `--mcp-config FILE`, `--read-only`, `--json`, `--save-images DIR`, `--no-daemon` (workers in this
   process), `--call-timeout`, `--connect-timeout`. `$CMCP_CLAUDE` names another `claude` command.

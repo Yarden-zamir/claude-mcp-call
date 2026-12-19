@@ -156,6 +156,15 @@ def _path_like(spec: str) -> bool:
     return "/" in spec or spec.startswith((".", "~"))
 
 
+def normalize_profile(profile: str | os.PathLike[str] | None) -> str | None:
+    """A profile name as given; a path-like profile (`./p`, `~/.claude-work`, `/x`) made absolute in the caller's
+    folder, so a daemon in another folder reads it the same way."""
+    if profile is None:
+        return None
+    spec = os.fspath(profile)
+    return str(Path(spec).expanduser().resolve()) if _path_like(spec) else spec
+
+
 @dataclass(frozen=True, slots=True)
 class Options:
     """One client's worker choice. `make` normalizes caller-relative paths, so a daemon in another folder reads
@@ -171,9 +180,7 @@ class Options:
              chrome: bool = False, builtin_tools: Iterable[str] = (), deny: Iterable[str] = (),
              mcp_config: Iterable[str | os.PathLike[str]] = (), claude: Sequence[str] = ("claude",),
              timeout: float = 120.0, connect_timeout: float = 30.0) -> Options:
-        spec = None if profile is None else os.fspath(profile)
-        if spec is not None and _path_like(spec):
-            spec = str(Path(spec).expanduser().resolve())
+        spec = normalize_profile(profile)
         mode = Mode(
             chrome=bool(chrome),
             cwd=str(Path(cwd).expanduser().resolve()) if cwd is not None else None,
@@ -782,9 +789,13 @@ def _canonical(data: Mapping[str, object]) -> str:
     return json.dumps(dict(data), sort_keys=True, separators=(",", ":"))
 
 
-def _discovery_env() -> dict[str, str]:
-    # An inherited CLAUDE_CONFIG_DIR (a parent Claude Code session) never adds or picks a profile.
-    return {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+def discovery_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment profile discovery reads: an inherited CLAUDE_CONFIG_DIR (a parent Claude Code session) never
+    adds or picks a profile. Explicit profile names and paths still resolve."""
+    return {k: v for k, v in (os.environ if base is None else base).items() if k != "CLAUDE_CONFIG_DIR"}
+
+
+_discovery_env = discovery_env
 
 
 @dataclass(frozen=True, slots=True)
@@ -1205,7 +1216,7 @@ class Hub:
                     future = claim.future
                     led.append((ckey, future))
                 groups.setdefault(pool.key, (pool, []))[1].append((index, real, ckey, future))
-            errors: list[BaseException] = []
+            errors: list[tuple[list[int], BaseException]] = []  # (the calls it hit, the failure)
 
             def run(pool: Pool, items: list[Item]) -> None:
                 try:
@@ -1214,7 +1225,7 @@ class Hub:
                     for _, _, ckey, future in items:
                         if future is not None:
                             coalescer.settle(ckey, future, error=exc)
-                    errors.append(exc)
+                    errors.append(([index for index, _, _, _ in items], exc))
                     return
                 for (index, _, ckey, future), answer in zip(items, answers, strict=True):
                     out[index] = answer
@@ -1234,9 +1245,23 @@ class Hub:
                 try:
                     out[index] = future.result()
                 except BaseException as exc:
-                    errors.append(_fresh(exc))
+                    errors.append(([index], _fresh(exc)))
             if errors:
-                raise next((e for e in errors if isinstance(e, ModelWasCalled)), errors[0])
+                # A possible model call is always fatal. Otherwise a failure hits only its own group: when other
+                # calls of this request finished (or were refused while routing), their outcomes stand and the hit
+                # calls become ToolFailed, so a caller never repeats a write that already ran. A request where
+                # nothing finished raises the failure as before.
+                fatal = next((e for _, e in errors if isinstance(e, ModelWasCalled)), None)
+                if fatal is not None:
+                    raise fatal
+                interrupt = next((e for _, e in errors if not isinstance(e, Exception)), None)
+                if interrupt is not None:
+                    raise interrupt
+                if all(a is None for a in out):
+                    raise errors[0][1]
+                for indexes, exc in errors:
+                    for index in indexes:
+                        out[index] = ToolFailed(calls[index], f"{type(exc).__name__}: {exc}")
         finally:
             for ckey, future in led:
                 if not future.done():

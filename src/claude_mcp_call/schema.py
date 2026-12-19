@@ -149,8 +149,25 @@ def required(schema: Schema) -> list[str]:
     return [str(r) for r in raw] if isinstance(raw, list) else []
 
 
+def _union(parts: list[str], any_name: str) -> str:
+    pieces = [piece for part in parts for piece in part.split(" | ")]
+    return any_name if any_name in pieces else " | ".join(dict.fromkeys(pieces))
+
+
+def _split(schema: Schema) -> tuple[Schema, list[Schema]]:
+    """(the schema without anyOf/oneOf, its union members)."""
+    return {k: v for k, v in schema.items() if k not in ("anyOf", "oneOf")}, _members(schema)
+
+
 def describe_type(schema: Schema) -> str:
-    """`string`, `integer`, `array of string`, `"a" | "b"`, `string | null`, or `any`."""
+    """`string`, `integer`, `array of string`, `"a" | "b"`, `string | null`, or `any`. Union members render one by
+    one (`"asc" | "desc" | null`)."""
+    own, members = _split(schema)
+    if members:
+        parts = [describe_type(m) for m in members]
+        if own.get("type") or "enum" in own or "const" in own:
+            parts.insert(0, describe_type(own))
+        return _union(parts, "any")
     enum = _enum(schema)
     if enum is not None:
         return " | ".join(json.dumps(v) for v in enum)
@@ -171,7 +188,14 @@ _PY = {"string": "str", "integer": "int", "number": "float", "boolean": "bool", 
 
 
 def py_type(schema: Schema, depth: int = 0) -> str:
-    """A Python type expression for a schema (uses `Literal`, `Any`, `list`, `dict`)."""
+    """A Python type expression for a schema (uses `Literal`, `Any`, `list`, `dict`). Union members render one by
+    one (`Literal['asc', 'desc'] | None`)."""
+    own, members = _split(schema)
+    if members and depth <= 4:
+        parts = [py_type(m, depth + 1) for m in members]
+        if own.get("type") or "enum" in own or "const" in own:
+            parts.insert(0, py_type(own, depth + 1))
+        return _union(parts, "Any")
     enum = _enum(schema)
     if enum is not None and enum and all(isinstance(v, str | int | bool) or v is None for v in enum):
         literals = [repr(v) for v in enum if v is not None]
