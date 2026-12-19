@@ -27,6 +27,7 @@ from .engine import (
     Call,
     LoopbackServer,
     ModelWasCalled,
+    ServerInfo,
     ToolFailed,
     Worker,
     WorkerError,
@@ -35,6 +36,7 @@ from .engine import (
     loopback_no_proxy,
     settings_env,
 )
+from .registry import derive_slug
 
 __all__ = ["VerifyFailed", "VerifyReport", "main", "verify"]
 
@@ -113,6 +115,14 @@ def _require_zero(worker: Worker, trap: _Trap) -> None:
         raise VerifyFailed("the worker's fake model server received no request")
 
 
+def probe_server(key: str, infos: Sequence[ServerInfo]) -> str:
+    """The exact server name for a probe given by name or by slug (`plugin:chat:chat` -> `chat`)."""
+    if any(i.name == key for i in infos):
+        return key
+    matches = [i.name for i in infos if derive_slug(i.name) == key]
+    return matches[0] if len(matches) == 1 else key
+
+
 def verify(probe: Call | None = None, *, config_dir: str | os.PathLike[str] | None = None, deny: Sequence[str] = (),
            connect_timeout: float = 30.0, claude: Sequence[str] = ("claude",), say: Callable[[str], None] = print,
            env: Mapping[str, str] | None = None) -> VerifyReport:
@@ -174,6 +184,7 @@ def verify(probe: Call | None = None, *, config_dir: str | os.PathLike[str] | No
                f"all {len(still)} connected server(s) still connected after /clear")
 
             if probe is not None:
+                probe = Call(probe_server(probe.server, worker.servers()), probe.tool, probe.input)
                 started = time.monotonic()
                 resources = worker.list_resources()
                 report.timings["list_resources_seconds"] = time.monotonic() - started

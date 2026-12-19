@@ -11,7 +11,8 @@ requires-python = ">=3.15"
 dependencies = []
 
 [project.scripts]
-claude-mcp-call = "claude_mcp_call:main"
+claude-mcp-call = "claude_mcp_call.cli:main"
+cmcp = "claude_mcp_call.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=9"]

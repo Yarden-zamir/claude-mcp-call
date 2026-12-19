@@ -5,6 +5,7 @@
 `127.0.0.1` fake `/v1/messages` server, so no request ever reaches a real model. `verify()` proves it.
 """
 
+from .cli import main
 from .client import Client, Server, Tool, call, call_each, call_many
 from .config import Config, ConfigError, Profile, discover_profiles, load_config, resolve_profile
 from .daemon import DaemonError, PoolSettings, stop_daemon
@@ -21,8 +22,9 @@ from .engine import (
     WorkerError,
     WorkerState,
 )
+from .policy import ReadOnlyPolicy, Verdict
 from .registry import Registry, RegistryError, ServerEntry, derive_slug
-from .verify import VerifyFailed, VerifyReport, main, verify
+from .verify import VerifyFailed, VerifyReport, verify
 
 __all__ = [
     "Answer",
@@ -36,6 +38,7 @@ __all__ = [
     "OfferChanged",
     "PoolSettings",
     "Profile",
+    "ReadOnlyPolicy",
     "Registry",
     "RegistryError",
     "Server",
@@ -44,6 +47,7 @@ __all__ = [
     "Tool",
     "ToolFailed",
     "ToolSpec",
+    "Verdict",
     "VerifyFailed",
     "VerifyReport",
     "Worker",

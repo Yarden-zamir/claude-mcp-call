@@ -6,8 +6,8 @@ Claude Code, with no model call and no tokens.
 It uses the connections Claude Code already has: plugins, `claude mcp add` servers and claude.ai connectors with
 their logins. It never reads Claude Code credentials; it only drives the `claude` CLI.
 
-> v1.0 is in progress. Shipped: the engine (`Worker`), config, registry, `--verify`, the shared daemon and
-> `Client`. The CLI, MCP proxy and `watch` follow.
+> v1.0 is in progress. Shipped: the engine (`Worker`), config, registry, `--verify`, the shared daemon,
+> `Client`, the `cmcp` CLI and the MCP proxy (`cmcp mcp`). `watch` follows.
 
 ## Install
 
@@ -16,6 +16,82 @@ uv tool install git+https://github.com/Yarden-zamir/claude-mcp-call
 ```
 
 Requires Python 3.15+ and [Claude Code](https://code.claude.com) on `PATH`, logged in. Zero Python dependencies.
+Installs two identical commands: `cmcp` and `claude-mcp-call`.
+
+## Command line
+
+```sh
+cmcp ls                                          # servers of every profile: slug, status, tools, fixes
+cmcp tools chat [--search TEXT] [--read-only]    # tools; --read-only shows exactly what read-only mode permits
+cmcp help chat read_channel                      # parameters: types, required, enums, defaults
+cmcp chat read_channel channel_id=C123 limit=10  # call: values typed from the live JSON schema
+cmcp chat post_message channel_id=C1 text=@msg.txt blocks:='[{"type": "divider"}]'
+cmcp chat read_channel '{"channel_id": "C123"}'  # or a JSON object; `-` reads one from stdin
+cmcp call ls some_tool                           # explicit form, when a server is named like a command
+cmcp builtin WebFetch url=https://example.com prompt=raw
+cmcp resources [chat]  /  cmcp resource chat file:///notes.md
+cmcp batch < calls.jsonl                         # {"id", "server", "tool", "input"} per line -> one result per line
+cmcp emit-pyi chat > chat_tools.pyi              # typed Protocol stub for IDEs and ty
+cmcp daemon status|stop|restart|refresh
+cmcp doctor                                      # Python, Claude Code, config, profiles, daemon, every server
+cmcp --verify [server tool ['{json}']]           # prove that no model runs
+```
+
+- Arguments: `key=value` is coerced by the tool's schema (`limit=10` becomes a number when the schema says
+  integer, `flag=true` a boolean, `tags=a` a one-item array, repeat a key to append; a string stays a string).
+  `key:=json` passes raw JSON, `key=@file` (or `@-` for stdin) reads a file, `\@` passes a literal `@`.
+  A missing required parameter or a bad value fails before the call, with the expected type.
+- Output: readable on a terminal (JSON pretty-printed), the raw tool text when piped, `--json` for an envelope
+  `{ok, text, images, meta}`. `--save-images DIR` writes returned images losslessly. Exit codes: 0 ok, 1 the call
+  failed (`error: ...` on stderr), 2 usage. `batch` exits 1 when any line failed.
+- Global options go anywhere on the line: `--profile NAME|DIR`, `--cwd DIR`, `--chrome`, `--builtin TOOLS`,
+  `--deny SERVER`, `--mcp-config FILE`, `--read-only`, `--json`, `--save-images DIR`, `--no-daemon` (workers in this
+  process), `--call-timeout`, `--connect-timeout`. `$CMCP_CLAUDE` names another `claude` command.
+
+## MCP proxy for other agents
+
+`cmcp mcp` is a standard MCP server (protocol 2024-11-05 to 2025-11-25) that offers Claude Code's servers to Codex,
+Gemini, Cursor, T3 Code or any MCP client. Every proxy shares the one warm daemon.
+
+```sh
+cmcp mcp --only chat --read-only                 # stdio (default): configure it as a command
+cmcp mcp --only chat,docs --http 127.0.0.1:8765  # Streamable HTTP at http://127.0.0.1:8765/mcp
+```
+
+- Implements `initialize`, `ping`, `tools/list` (full input schemas), `tools/call` (text and native `image`
+  blocks), `resources/list` and `resources/read`. Calls run concurrently.
+- One server gives its own tool names (`read_channel`); several give `<alias>__<tool>` (`chat__read_channel`).
+  Without `--only`, every connected server is offered under its slug. `--builtin WebFetch` adds built-ins as one more
+  source (`builtin__WebFetch`). `--profile`, `--cwd` and `--chrome` work as on the command line.
+- `--http` binds loopback addresses only (`127.0.0.1`, `::1`, `localhost`) and refuses `0.0.0.0` or any other
+  address. It rejects requests whose `Host` or `Origin` is not loopback, gives sessions through `Mcp-Session-Id`, and
+  with `--token TOKEN` (or `$CMCP_MCP_TOKEN`) requires `Authorization: Bearer TOKEN`.
+
+### Read-only mode (use it for agents)
+
+**Give agents `--read-only`** unless they must write. Claude Code strips MCP `readOnlyHint` annotations, so the
+classifier decides by name, before anything runs, and fails closed:
+
+1. `read_only.deny` globs in the config block a tool; then `read_only.allow` globs permit it.
+2. A name containing a write or action word is blocked: `send`, `post`, `create`, `add`, `new`, `write`, `edit`,
+   `update`, `set`, `put`, `patch`, `delete`, `remove`, `drop`, `archive`, `close`, `reopen`, `resolve`, `transition`,
+   `merge`, `assign`, `schedule`, `upload`, `complete`, `respond`, `reply`, `comment`, `react`, `run`, `exec`,
+   `execute`, `trigger`, `install`, `uninstall`, `navigate`, `click`, `type`, `form_input`, `javascript`,
+   `computer`, `file_upload`, `tabs_create`, `tabs_close`, `resize`.
+3. Otherwise it is permitted only when its name contains a read word: `get`, `list`, `read`, `search`, `find`,
+   `fetch`, `query`, `describe`, `inspect`, `check`, `show`, `view`, `lookup`, `diff`, `analyze`, `suggest`,
+   `validate`, `count`, `tabs_context`, or is `whoami`, `ping`, `status` or `health`. Everything else is blocked.
+
+Names split into words at `_`, `-`, `.` and camelCase (`searchIssuesUsingQuery` -> search, issues, using, query),
+and words match whole (`list_posts` is a read; `update_settings` is a write). `resolve` is a write word, so a
+`resolve_*` lookup tool needs a `read_only.allow` entry. Globs match the tool name or `<server>/<tool>`:
+
+```json
+{"read_only": {"allow": ["resolve_library_id", "docs/render_*"], "deny": ["*_secret*"]}}
+```
+
+`cmcp tools <server> --read-only` lists exactly what is permitted (and names the blocked tools on stderr);
+`cmcp help <server> <tool>` gives the verdict and its reason. Blocked tools are not listed and cannot be called.
 
 ## Use
 
@@ -64,13 +140,13 @@ was in flight raises `DaemonError`, because it may have run).
   inspect command. After those 15 min, the next call to such a server checks it again on a new worker.
 - If any worker reports a possible real model call (`ModelWasCalled`), its pool refuses all work until `refresh`.
 - After `claude mcp login` or adding a server, run `refresh` (`Client.refresh()`, or
-  `python -m claude_mcp_call.daemon refresh`): it starts a new generation of caches, discovery and workers. Calls
+  `cmcp daemon refresh`): it starts a new generation of caches, discovery and workers. Calls
   still running finish on the old workers and answer only their own callers.
 - `Client(socket_path=...)` may name another socket (relative paths are taken from the current folder). An existing
   folder there is never changed: it must belong to you and be writable only by you. That daemon's pid, log and start
   lock live in `$XDG_CACHE_HOME/claude-mcp-call/sockets/<hash of the socket path>/`, never next to the socket.
-- `python -m claude_mcp_call.daemon status|stop|refresh` inspects or controls it (`stop` waits until the daemon
-  is confirmed gone). It runs with the environment
+- `cmcp daemon status|stop|restart|refresh` (or `python -m claude_mcp_call.daemon ...`) inspects or controls it
+  (`stop` waits until the daemon is confirmed gone). It runs with the environment
   of the process that started it, minus nested Claude Code session variables and `CLAUDE_CONFIG_DIR`.
 - Only your user can reach the socket. Any client on it can start workers with any `claude` command, as you.
 
@@ -119,8 +195,8 @@ and `$CLAUDE_CONFIG_DIR`.
 ## Prove that no model runs
 
 ```sh
-claude-mcp-call --verify
-claude-mcp-call --verify "<server>" <tool> '<json input>' [--profile ~/.claude-work]
+cmcp --verify
+cmcp --verify <server> <tool> '<json input>' [--profile work]
 ```
 
 1. A local trap server takes the model API. A normal prompt must send its model request there.

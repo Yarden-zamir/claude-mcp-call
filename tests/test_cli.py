@@ -1,0 +1,284 @@
+import ast
+import base64
+import io
+import json
+import os
+import shutil
+import signal
+import tempfile
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from claude_mcp_call import ToolSpec, cli, stop_daemon
+from claude_mcp_call.daemon import _pid_alive
+from claude_mcp_call.stubs import class_name, emit_pyi
+
+
+class Run:
+    def __init__(self, code: int, out: str, err: str):
+        self.code, self.out, self.err = code, out, err
+
+    def json(self) -> Any:
+        return json.loads(self.out)
+
+
+class TTY(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+@pytest.fixture
+def home(isolated_home: Path, fake_claude: tuple[str, ...], monkeypatch: pytest.MonkeyPatch) -> Path:
+    (isolated_home / ".claude").mkdir()
+    monkeypatch.setenv("CMCP_CLAUDE", " ".join(fake_claude))
+    return isolated_home
+
+
+def cmcp(*argv: str, stdin: str = "", tty: bool = False, daemon: bool = False) -> Run:
+    out = TTY() if tty else io.StringIO()
+    err = io.StringIO()
+    args = list(argv) if daemon else ["--no-daemon", *argv]
+    code = cli.main(args, stdout=out, stderr=err, stdin=io.StringIO(stdin))
+    return Run(code, out.getvalue(), err.getvalue())
+
+
+def test_overview_version_and_usage(home: Path) -> None:
+    run = cmcp()
+    assert run.code == 0 and "usage: cmcp" in run.out and "emit-pyi" in run.out and "--read-only" in run.out
+    assert cmcp("--version").out.startswith("claude-mcp-call ")
+    assert cmcp("--help").code == 0
+    bad = cmcp("echo")
+    assert bad.code == 2 and "cmcp echo <tool>" in bad.err
+    assert cmcp("--bogus").code == 2
+    assert cmcp("tools").code == 2  # argparse: missing server
+    assert cmcp("help").code == 0
+
+
+def test_ls_and_tools(home: Path) -> None:
+    rows = cmcp("--json", "ls").json()
+    assert isinstance(rows, list)
+    by_slug = {r["slug"]: r for r in rows}
+    assert by_slug["echo"]["status"] == "connected" and by_slug["echo"]["tools"] >= 10
+    assert "claude mcp login locked" in by_slug["locked"]["diagnostic"]
+    piped = cmcp("ls").out.splitlines()
+    assert "echo\tconnected\tdefault" in piped[0]
+    tty = cmcp("ls", tty=True).out
+    assert tty.startswith("SERVER") and "! locked" in tty
+
+    names = [line.split("\t")[0] for line in cmcp("tools", "echo").out.splitlines()]
+    assert {"echo", "image", "fail", "whoami"} <= set(names)
+    assert cmcp("tools", "echo", "--search", "WHOAMI").out.startswith("whoami\t")
+    read_only = cmcp("tools", "echo", "--read-only", tty=True)
+    assert read_only.out.split() [0] == "whoami" and "blocked by --read-only" in read_only.err
+    specs = cmcp("tools", "echo", "--read-only", "--json").json()
+    assert specs == [{"name": "whoami", "server": "echo", "wire_name": "mcp__echo__whoami", "description": "tool mcp__echo__whoami",
+                      "input_schema": {"type": "object", "properties": {"text": {"type": "string"}}}, "read_only": False,
+                      "read_only_verdict": "allowed: read-only name 'whoami'"}]
+    builtins = [line.split("\t")[0] for line in cmcp("--builtin", "WebFetch", "tools", "builtin").out.splitlines()]
+    assert builtins == ["ListMcpResourcesTool", "ReadMcpResourceTool", "WebFetch"]
+    assert cmcp("tools", "ghost").code == 1
+
+
+def test_help(home: Path) -> None:
+    run = cmcp("help", "echo", "echo", tty=True)
+    assert run.code == 0
+    assert run.out.startswith("echo  (echo)") and "text  string  optional" in run.out
+    assert "Read-only mode: blocked" in run.out and "Example: cmcp echo echo" in run.out
+    spec = cmcp("--json", "help", "echo", "whoami").json()
+    assert isinstance(spec, dict) and spec["read_only_mode"] == {"allowed": True, "reason": "allowed: read-only name 'whoami'"}
+    missing = cmcp("help", "echo", "nope")
+    assert missing.code == 1 and "has no tool 'nope'" in missing.err
+
+
+def test_direct_calls_coerce_and_render(home: Path, tmp_path: Path) -> None:
+    body = tmp_path / "body.txt"
+    body.write_text("from a file")
+    run = cmcp("echo", "echo", "text=hi", "n:=3", "flag:=true", "tags:=[\"a\"]", f"body=@{body}")
+    assert run.code == 0
+    assert json.loads(run.out) == {"text": "hi", "n": 3, "flag": True, "tags": ["a"], "body": "from a file"}
+    assert run.out == '{"body": "from a file", "flag": true, "n": 3, "tags": ["a"], "text": "hi"}'  # raw when piped
+    assert cmcp("echo", "echo", '{"raw": [1]}').out == '{"raw": [1]}'
+    assert cmcp("echo", "echo", "-", stdin='{"piped": true}').out == '{"piped": true}'
+    assert cmcp("call", "echo", "echo", "x=1").out == '{"x": "1"}'
+    assert cmcp("echo", "echo", "text=hi", tty=True).out == '{\n  "text": "hi"\n}\n'  # pretty on a TTY
+    envelope = cmcp("--json", "echo", "echo", "text=hi").json()
+    assert isinstance(envelope, dict) and envelope["ok"] is True and envelope["text"] == '{"text": "hi"}'
+    assert envelope["meta"]["server"] == "echo" and envelope["meta"]["tool"] == "echo" and envelope["images"] == []
+    usage = cmcp("echo", "echo", "positional")
+    assert usage.code == 2 and "expected key=value" in usage.err
+
+
+def test_failures_and_read_only_calls(home: Path) -> None:
+    failed = cmcp("echo", "fail")
+    assert failed.code == 1 and failed.err == "error: boom\n" and failed.out == ""
+    envelope = cmcp("--json", "echo", "fail").json()
+    assert envelope == {"ok": False, "error": "boom", "type": "ToolFailed", "meta": {"server": "echo", "tool": "fail"}}
+    blocked = cmcp("--read-only", "echo", "echo", "text=x")
+    assert blocked.code == 1 and "blocked by --read-only" in blocked.err
+    assert cmcp("--read-only", "echo", "whoami").out == "default"
+    needs_login = cmcp("locked", "hi")
+    assert needs_login.code == 1 and "claude mcp login locked" in needs_login.err
+    unknown = cmcp("ghost", "x")
+    assert unknown.code == 1 and "unknown server 'ghost'" in unknown.err
+
+
+def test_images(home: Path, tmp_path: Path) -> None:
+    shown = cmcp("echo", "image", tty=True)
+    assert "1 image(s) not shown (image/png 5 bytes)" in shown.err
+    envelope = cmcp("--json", "echo", "image").json()
+    assert isinstance(envelope, dict) and envelope["images"] == [{"media_type": "image/png", "bytes": 5,
+                                                                  "data": base64.b64encode(b"LOSSY").decode()}]
+    folder = tmp_path / "imgs"
+    saved = cmcp("--save-images", str(folder), "echo", "image")
+    assert (folder / "image-1.png").read_bytes() == b"LOSSY" and "saved image:" in saved.err
+    again = cmcp("--json", "--save-images", str(folder), "echo", "lossless").json()
+    assert isinstance(again, dict) and again["images"][0]["path"].endswith("lossless-1.png")
+    assert (folder / "lossless-1.png").read_bytes() == b"ORIGINAL"
+    cmcp("--save-images", str(folder), "echo", "image")
+    assert (folder / "image-1-2.png").exists()  # never overwrites
+
+
+def test_builtin_resources(home: Path) -> None:
+    assert cmcp("builtin", "WebFetch", "url=https://example.invalid", "prompt=raw").out == "# Fake Page\n\nhello"
+    assert cmcp("builtin", "Nope").code == 1
+    listing = cmcp("resources", "echo")
+    assert json.loads(listing.out) == [{"uri": "file:///a", "server": "echo"}]
+    assert "file:///a" in cmcp("resources", tty=True).out
+    data = cmcp("--json", "resources").json()
+    assert isinstance(data, dict) and data["resources"] == [{"uri": "file:///a", "name": "file:///a"}]
+    assert "resource body" in cmcp("resource", "echo", "file:///a").out
+
+
+def test_batch_jsonl(home: Path, tmp_path: Path) -> None:
+    lines = [
+        {"id": "a", "server": "echo", "tool": "echo", "input": {"n": 1}},
+        {"server": "echo", "tool": "fail"},
+        {"server": "echo", "tool": "image"},
+        {"id": 4, "tool": "WebFetch", "arguments": {"url": "https://x.invalid", "prompt": "raw"}},
+        {"server": "ghost", "tool": "x"},
+        "not an object",
+        {"server": "echo"},
+    ]
+    text = "\n".join(json.dumps(line) for line in lines) + "\n\n{broken\n"
+    run = cmcp("batch", stdin=text)
+    assert run.code == 1
+    out = [json.loads(line) for line in run.out.splitlines()]
+    assert len(out) == 8 and [o["line"] for o in out] == [1, 2, 3, 4, 5, 6, 7, 9]
+    assert out[0] == {"line": 1, "id": "a", "ok": True, "text": '{"n": 1}', "images": []}
+    assert out[1] == {"line": 2, "ok": False, "error": "boom", "type": "ToolFailed"}
+    assert out[2]["images"] == [{"media_type": "image/png", "bytes": 5, "data": base64.b64encode(b"LOSSY").decode()}]
+    assert out[3]["id"] == 4 and out[3]["text"] == "# Fake Page\n\nhello"
+    assert "unknown server 'ghost'" in out[4]["error"]
+    assert out[5]["type"] == "UsageError" and out[6]["type"] == "UsageError" and "invalid JSON" in out[7]["error"]
+    ok_file = tmp_path / "calls.jsonl"
+    ok_file.write_text(json.dumps({"server": "echo", "tool": "whoami"}) + "\n")
+    assert cmcp("batch", str(ok_file)).code == 0
+    read_only = [json.loads(line) for line in cmcp("--read-only", "batch", str(ok_file), stdin="").out.splitlines()]
+    assert read_only[0]["ok"] is True
+    blocked = cmcp("--read-only", "batch", stdin=json.dumps({"server": "echo", "tool": "echo"}))
+    assert blocked.code == 1 and "blocked by --read-only" in json.loads(blocked.out)["error"]
+
+
+def test_emit_pyi(home: Path, tmp_path: Path) -> None:
+    run = cmcp("emit-pyi", "echo")
+    assert run.code == 0 and "class Echo(Protocol):" in run.out
+    assert "    def echo(self, *, text: str = ...) -> Answer:" in run.out
+    namespace: dict[str, object] = {}
+    exec(compile(run.out, "echo.pyi", "exec"), namespace)  # a valid module that imports
+    assert "Echo" in namespace
+    target = tmp_path / "echo_tools.pyi"
+    assert cmcp("emit-pyi", "echo", "-o", str(target)).code == 0 and target.read_text() == run.out
+
+
+def test_emit_pyi_types() -> None:
+    schema = {"type": "object", "required": ["channel_id", "kind"], "properties": {
+        "channel_id": {"type": "string", "description": "The channel.\nSecond line."},
+        "limit": {"type": "integer", "default": 10},
+        "kind": {"type": "string", "enum": ["a", "b"]},
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "maybe": {"type": ["boolean", "null"]},
+    }}
+    specs = [ToolSpec("plugin:chat:chat", "read_channel", "w", 'Read a channel. Has """quotes""" and \\ slashes.', schema),
+             ToolSpec("plugin:chat:chat", "odd-name", "w", "", {}),
+             ToolSpec("plugin:chat:chat", "weird_params", "w", "", {"properties": {"not ok": {"type": "string"}, "class": {}}}),
+             ToolSpec("plugin:chat:chat", "bare", "w", "", {})]
+    text = emit_pyi("chat-2", specs)
+    tree = ast.parse(text)
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef))
+    assert cls.name == "Chat2"
+    methods = {n.name: n for n in cls.body if isinstance(n, ast.FunctionDef)}
+    assert set(methods) == {"read_channel", "weird_params", "bare"}
+    assert ("def read_channel(self, *, channel_id: str, kind: Literal['a', 'b'], limit: int = ..., tags: list[str] = ..., "
+            "maybe: bool | None = ...) -> Answer:") in text
+    assert "def weird_params(self, input: Mapping[str, Any] | None = None, /, **kwargs: Any) -> Answer:" in text
+    assert "def bare(self) -> Answer:" in text
+    assert "channel_id: The channel. Second line." in text
+    assert "# Not Python identifiers (call them as srv[name](...)): odd-name" in text
+    assert str(ast.get_docstring(methods["read_channel"])).startswith('Read a channel. Has """quotes""" and \\ slashes.')
+    assert class_name("365") == "Server365" and class_name("microsoft-365") == "Microsoft365"
+    exec(compile(emit_pyi("empty", []), "empty.pyi", "exec"), {})
+
+
+def test_doctor_and_daemon_commands(home: Path) -> None:
+    report = cmcp("--json", "doctor").json()
+    assert isinstance(report, dict) and report["ok"] is True
+    checks = {c["check"]: c for c in report["checks"]}
+    assert checks["claude"]["ok"] and checks["config"]["ok"] and checks["servers"]["ok"]
+    assert checks["daemon"]["detail"] == "not running (starts on first use)"
+    assert checks["server locked"]["ok"] is False and checks["server locked"]["fatal"] is False
+    text = cmcp("doctor").out
+    assert "ok    python" in text and "warn  server locked" in text and "SERVER" in text
+    status = cmcp("daemon", "status")
+    assert status.code == 1 and "not running" in status.err
+    assert cmcp("daemon", "stop").out == "not running\n"
+    assert cmcp("daemon", "refresh").code == 0
+
+
+def test_doctor_fails_on_bad_config_or_missing_claude(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = tmp_path / "config" / "claude-mcp-call" / "config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text('{"nope": 1}')
+    bad = cmcp("doctor")
+    assert bad.code == 1 and "FAIL  config" in bad.out and "unknown keys: nope" in bad.out
+    config.unlink()
+    monkeypatch.setenv("CMCP_CLAUDE", "definitely-not-claude-xyz")
+    missing = cmcp("doctor")
+    assert missing.code == 1 and "FAIL  claude" in missing.out
+
+
+@pytest.fixture
+def daemon_home(home: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    root = Path(tempfile.mkdtemp(prefix="cmcp"))  # short: the socket path must fit in sun_path
+    monkeypatch.setenv("XDG_CACHE_HOME", str(root))
+    sock = root / "claude-mcp-call" / "daemon.sock"
+    try:
+        yield root
+    finally:
+        stop_daemon(sock, timeout=10)
+        pid = sock.with_suffix(".pid")
+        if pid.exists() and pid.read_text().strip().isdigit() and _pid_alive(int(pid.read_text())):
+            os.kill(int(pid.read_text()), signal.SIGKILL)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_daemon_mode_calls_and_lifecycle(daemon_home: Path) -> None:
+    assert cmcp("echo", "echo", "a=1", daemon=True).out == '{"a": "1"}'
+    status = cmcp("--json", "daemon", "status", daemon=True).json()
+    assert isinstance(status, dict) and status["running"] is True and status["workers"] >= 1
+    assert "daemon pid" in cmcp("daemon", "status", daemon=True, tty=True).out
+    refreshed = cmcp("--json", "daemon", "refresh", daemon=True).json()
+    assert isinstance(refreshed, dict) and refreshed["generation"] == 1
+    restarted = cmcp("--json", "daemon", "restart", daemon=True).json()
+    assert isinstance(restarted, dict) and restarted["running"] is True and restarted["pid"] != status["pid"]
+    assert cmcp("daemon", "stop", daemon=True).out == "stopped\n"
+    assert cmcp("daemon", "status", daemon=True).code == 1
+
+
+def test_verify_through_the_cli(home: Path) -> None:
+    run = cmcp("--verify", "echo", "echo", '{"text": "probe"}')
+    assert run.code == 0, run.err
+    assert "1. ok trap" in run.out and "4. ok probe" in run.out and "ok: $0" in run.out
+    assert cmcp("--verify", "echo").code == 2
