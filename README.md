@@ -34,7 +34,7 @@ cmcp batch < calls.jsonl                         # {"id", "server", "tool", "inp
 cmcp emit-pyi chat > chat_tools.pyi              # typed Protocol stub for IDEs and ty
 cmcp daemon status|stop|restart|refresh
 cmcp doctor                                      # Python, Claude Code, config, profiles, daemon, every server
-cmcp --verify [server tool ['{json}']]           # prove that no model runs
+cmcp --verify [server tool ['{json}']]           # prove that no model runs (same profile, deny and read-only rules)
 ```
 
 - Arguments: `key=value` is coerced by the tool's schema (`limit=10` becomes a number when the schema says
@@ -67,7 +67,9 @@ cmcp mcp --only chat,docs --http 127.0.0.1:8765  # Streamable HTTP at http://127
 - `--http` binds exactly `127.0.0.1`, `::1` or `localhost` (as `127.0.0.1`) and refuses `0.0.0.0`, `127.0.0.2` or
   any other address. Requests whose `Host` is not one of those names, or whose `Origin` is present but not an
   http(s) origin on one of them (`null` included), get 403. `initialize` opens a session (`Mcp-Session-Id`) that
-  remembers the negotiated protocol version; an unsupported or different `MCP-Protocol-Version` header gets 400.
+  remembers the negotiated protocol version; an unsupported or different `MCP-Protocol-Version` header gets 400
+  (on `DELETE` too). `Host` must be exactly a loopback authority and `Origin` exactly `http(s)://<loopback>[:port]`.
+  Closing the proxy ends open keep-alive connections.
   With `--token TOKEN` (or `$CMCP_MCP_TOKEN`) every request needs `Authorization: Bearer TOKEN`; the token never
   reaches the daemon or Claude Code workers.
 
@@ -105,7 +107,9 @@ write word, so a `resolve_*` lookup tool needs a `read_only.allow` entry too. Gl
 The same check runs before every dispatch: direct calls, `batch` rows (after resolving aliases to the canonical
 tool and server), `builtin`, `resources`, `resource`, the proxy's `tools/call`, `resources/list` and
 `resources/read`, and the `--verify` probe. A checked call is sent to the exact server name it was checked against,
-so an alias or slug that changes meaning later (after `cmcp daemon refresh`) can never reroute it.
+in the profile it resolved in, so an alias, slug or another profile can never take it over later (after
+`cmcp daemon refresh`). In read-only mode the resource tools need a `server` input (`cmcp builtin
+ListMcpResourcesTool server=chat`); `cmcp --read-only resources` lists server by server.
 
 ## Use
 

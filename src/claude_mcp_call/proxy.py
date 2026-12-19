@@ -56,7 +56,7 @@ class Backend(Protocol):
     def resolve(self, server: str) -> ServerEntry: ...
     def tools(self, server: str) -> list[ToolSpec]: ...
     def call(self, server: str, tool: str, input: Mapping[str, object] | None = None, *,
-             coalesce_ttl: float | None = None, exact: bool = False) -> Answer: ...
+             coalesce_ttl: float | None = None, exact: bool = False, profile: str | None = None) -> Answer: ...
 
 
 class RpcError(Exception):
@@ -70,21 +70,22 @@ class RpcError(Exception):
 @dataclass(frozen=True, slots=True)
 class Exposed:
     """One tool as the proxy offers it: `name` is the MCP name, `key` the server key the user gave, `server` the
-    exact server name it was authorized for (`""` for both: a built-in)."""
+    exact server name and `profile` the profile folder it was authorized for (`""` and None: a built-in)."""
 
     name: str
     key: str
     server: str
     spec: ToolSpec
+    profile: str | None = None
 
 
-def call_retrying(backend: Backend, server: str, tool: str, input: Mapping[str, object]) -> Answer:
-    """One call bound to an exact server name (never rerouted by an alias or slug). An `OfferChanged` (nothing ran,
-    the offer moved under the plan) is tried once more, on the same server."""
+def call_retrying(backend: Backend, server: str, tool: str, input: Mapping[str, object], profile: str | None) -> Answer:
+    """One call bound to an exact server name in one profile folder (never rerouted by an alias, a slug or another
+    profile). An `OfferChanged` (nothing ran, the offer moved under the plan) is tried once more, on the same server."""
     try:
-        return backend.call(server, tool, input, exact=True)
+        return backend.call(server, tool, input, exact=True, profile=profile)
     except OfferChanged:
-        return backend.call(server, tool, input, exact=True)
+        return backend.call(server, tool, input, exact=True, profile=profile)
 
 
 def _prefix(key: str) -> str:
@@ -115,7 +116,7 @@ class Proxy:
         self.log = log
         self._lock = threading.Lock()
         self._table: dict[str, Exposed] | None = None
-        self._resource_owner: dict[str, tuple[str, str]] = {}  # uri -> (key, exact server name)
+        self._resource_owner: dict[str, tuple[str, str, str]] = {}  # uri -> (key, exact server name, profile folder)
 
     # -- discovery --
 
@@ -143,19 +144,19 @@ class Proxy:
         prefixed = len(keys) + (1 if self.builtins else 0) > 1
         table: dict[str, Exposed] = {}
 
-        def add(key: str, server: str, spec: ToolSpec, source: str) -> None:
+        def add(key: str, server: str, spec: ToolSpec, source: str, profile: str | None = None) -> None:
             if not self.policy.classify(spec.name, [key, server] if server else []):
                 return
             name = f"{_prefix(source)}__{spec.name}" if prefixed else spec.name
             if name in table:
                 self.log(f"skipping {source}/{spec.name}: the name {name!r} is taken by {table[name].key or BUILTIN_SOURCE}")
                 return
-            table[name] = Exposed(name, key, server, spec)
+            table[name] = Exposed(name, key, server, spec, profile)
 
         for key, entry in self._entries(keys):
             for spec in entry.tools:
                 if spec.server == entry.name:
-                    add(key, entry.name, spec, key)
+                    add(key, entry.name, spec, key, str(entry.profile.path))
         if self.builtins:
             try:
                 specs = self.backend.tools("")
@@ -274,7 +275,7 @@ class Proxy:
         item = self._lookup(name)
         self._authorize(item.spec.name, item.key, item.server, name)
         try:
-            answer = call_retrying(self.backend, item.server, item.spec.name, arguments)
+            answer = call_retrying(self.backend, item.server, item.spec.name, arguments, item.profile)
         except ToolFailed as exc:
             return {"content": [{"type": "text", "text": exc.reason}], "isError": True}
         except Exception as exc:  # routing, worker and daemon failures are tool errors the agent can read
@@ -285,13 +286,13 @@ class Proxy:
 
     def list_resources(self) -> list[JSON]:
         out: list[JSON] = []
-        owners: dict[str, tuple[str, str]] = {}
+        owners: dict[str, tuple[str, str, str]] = {}
         for key, entry in self._entries(self.keys()):
             if not self.policy.classify("ListMcpResourcesTool", [key, entry.name]):
                 self.log(f"resources of {key!r} are not listed: ListMcpResourcesTool is blocked by --read-only")
                 continue
             try:
-                answer = call_retrying(self.backend, "", "ListMcpResourcesTool", {"server": entry.name})
+                answer = call_retrying(self.backend, "", "ListMcpResourcesTool", {"server": entry.name}, str(entry.profile.path))
             except Exception as exc:
                 self.log(f"resources of {key!r} are unavailable: {exc}")
                 continue
@@ -300,7 +301,7 @@ class Proxy:
                 assert isinstance(uri, str)
                 if uri in owners:
                     continue
-                owners[uri] = (key, entry.name)
+                owners[uri] = (key, entry.name, str(entry.profile.path))
                 out.append(item)
         with self._lock:
             self._resource_owner = owners
@@ -316,17 +317,17 @@ class Proxy:
             keys = self.keys()
             if len(keys) == 1:
                 entries = self._entries(keys)
-                owner = (keys[0], entries[0][1].name) if entries else None
+                owner = (keys[0], entries[0][1].name, str(entries[0][1].profile.path)) if entries else None
             else:
                 self.list_resources()
                 with self._lock:
                     owner = self._resource_owner.get(uri)
         if owner is None:
             raise RpcError(RESOURCE_NOT_FOUND, f"resource not found: {uri}", {"uri": uri})
-        key, server = owner
+        key, server, profile = owner
         self._authorize("ReadMcpResourceTool", key, server, f"reading {uri}")
         try:
-            answer = call_retrying(self.backend, "", "ReadMcpResourceTool", {"server": server, "uri": uri})
+            answer = call_retrying(self.backend, "", "ReadMcpResourceTool", {"server": server, "uri": uri}, profile)
         except ToolFailed as exc:
             raise RpcError(RESOURCE_NOT_FOUND, exc.reason, {"uri": uri}) from None
         return {"contents": resource_contents(uri, answer)}
@@ -441,14 +442,25 @@ def _is_loopback(host: str) -> bool:
     return host.lower() in LOOPBACK_NAMES
 
 
+_LOOPBACK_HOST = r"(?:127\.0\.0\.1|localhost|\[::1\])"
+_AUTHORITY = re.compile(rf"{_LOOPBACK_HOST}(?::(?P<port>[0-9]{{1,5}}))?", re.IGNORECASE)
+_ORIGIN = re.compile(rf"https?://{_LOOPBACK_HOST}(?::(?P<port>[0-9]{{1,5}}))?", re.IGNORECASE)
+
+
+def _port_ok(match: re.Match[str] | None) -> bool:
+    return match is not None and (match.group("port") is None or 0 < int(match.group("port")) <= 65535)
+
+
+def _host_ok(host: str) -> bool:
+    """A `Host` header is accepted only as an entire loopback authority: `127.0.0.1`, `localhost` or `[::1]`,
+    optionally with `:PORT`. Anything else (suffixes, user info, other addresses) fails."""
+    return _port_ok(_AUTHORITY.fullmatch(host))
+
+
 def _origin_ok(origin: str) -> bool:
-    """An `Origin` header is accepted only as http(s) on a loopback host; `null`, opaque and malformed origins fail."""
-    try:
-        parts = urlsplit(origin)
-        parts.port  # noqa: B018 - raises ValueError for a malformed port
-    except ValueError:
-        return False
-    return parts.scheme in ("http", "https") and _is_loopback(parts.hostname or "") and parts.path in ("", "/")
+    """An `Origin` header is accepted only as a serialized http(s) origin of a loopback host (`scheme://host[:port]`,
+    nothing more): `null`, opaque origins, user info, paths, queries, fragments and malformed ports fail."""
+    return _port_ok(_ORIGIN.fullmatch(origin))
 
 
 def parse_bind(spec: str) -> tuple[str, int]:
@@ -477,11 +489,45 @@ def parse_bind(spec: str) -> tuple[str, int]:
 
 
 class _HttpServer(http.server.ThreadingHTTPServer):
+    """Tracks accepted sockets, so `close_all` ends keep-alive connections as well as the listener."""
+
     daemon_threads = True
     block_on_close = False
 
+    def __init__(self, address: tuple[str, int], handler: type[http.server.BaseHTTPRequestHandler]):
+        self._open: set[socket.socket] = set()
+        self._open_lock = threading.Lock()
+        self.closed = False
+        super().__init__(address, handler)
+
+    def process_request(self, request: socket.socket | tuple[bytes, socket.socket], client_address: object) -> None:
+        if isinstance(request, socket.socket):
+            with self._open_lock:
+                if self.closed:
+                    self.shutdown_request(request)
+                    return
+                self._open.add(request)
+        super().process_request(request, client_address)
+
+    def shutdown_request(self, request: socket.socket | tuple[bytes, socket.socket]) -> None:
+        if isinstance(request, socket.socket):
+            with self._open_lock:
+                self._open.discard(request)
+        super().shutdown_request(request)
+
     def handle_error(self, request: object, client_address: object) -> None:
         pass
+
+    def close_all(self) -> None:
+        with self._open_lock:
+            self.closed = True
+            sockets = list(self._open)
+            self._open.clear()
+        for sock in sockets:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
 
 
 class HttpProxy:
@@ -520,9 +566,11 @@ class HttpProxy:
         self.server.serve_forever()
 
     def close(self) -> None:
+        """Stop listening and end every accepted connection, so no request is served after this returns."""
         if self._thread is not None:  # shutdown() waits for a serve loop, so only stop one that runs
             self.server.shutdown()
         self.server.server_close()
+        self.server.close_all()
         if self._thread is not None:
             self._thread.join(timeout=5)
 
@@ -555,9 +603,11 @@ class HttpProxy:
                 if urlsplit(self.path).path.rstrip("/") != outer.path.rstrip("/"):
                     self.reply(404, _error(None, INVALID_REQUEST, "not found"))
                     return False
-                host = (self.headers.get("Host") or "").strip()
-                host_name = host[1:].partition("]")[0] if host.startswith("[") else host.rpartition(":")[0] or host
-                if not host or not _is_loopback(host_name):
+                if outer.server.closed:
+                    self.close_connection = True
+                    self.reply(503, _error(None, INTERNAL_ERROR, "shutting down"))
+                    return False
+                if not _host_ok((self.headers.get("Host") or "").strip()):
                     self.reply(403, _error(None, INVALID_REQUEST, "forbidden Host"))
                     return False
                 origin = self.headers.get("Origin")
@@ -582,20 +632,32 @@ class HttpProxy:
                     return False, None
                 if isinstance(payload, dict) and payload.get("method") == "initialize":
                     return True, None
+                sid = self.live_session()
+                return sid is not None, sid
+
+            def live_session(self) -> str | None:
+                """The request's live session id, or None after an error reply: a missing id is 400, an unknown one
+                404, and an `MCP-Protocol-Version` header that is unsupported or not the session's is 400. Nothing
+                changes state before this passes."""
+                header = self.headers.get("MCP-Protocol-Version")
+                if header is not None and header not in PROTOCOL_VERSIONS:
+                    self.reply(400, _error(None, INVALID_REQUEST, f"unsupported MCP-Protocol-Version {header!r} "
+                                                                  f"(supported: {', '.join(PROTOCOL_VERSIONS)})"))
+                    return None
                 sid = self.headers.get("Mcp-Session-Id")
                 if not sid:
                     self.reply(400, _error(None, INVALID_REQUEST, "missing Mcp-Session-Id (send initialize first)"))
-                    return False, None
+                    return None
                 with outer._lock:
                     version = outer.sessions.get(sid)
                 if version is None:
                     self.reply(404, _error(None, INVALID_REQUEST, "unknown or expired session"))
-                    return False, None
+                    return None
                 if header is not None and header != version:
                     self.reply(400, _error(None, INVALID_REQUEST, f"MCP-Protocol-Version {header!r} does not match "
                                                                   f"the session's {version!r}"))
-                    return False, None
-                return True, sid
+                    return None
+                return sid
 
             def open_session(self, response: object) -> str | None:
                 result = response.get("result") if isinstance(response, dict) else None
@@ -644,7 +706,9 @@ class HttpProxy:
             def do_DELETE(self) -> None:
                 if not self.guard():
                     return
-                sid = self.headers.get("Mcp-Session-Id") or ""
+                sid = self.live_session()
+                if sid is None:
+                    return
                 with outer._lock:
                     known = outer.sessions.pop(sid, None) is not None
                 self.reply(200 if known else 404, {} if known else _error(None, INVALID_REQUEST, "unknown session"))

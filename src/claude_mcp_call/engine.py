@@ -107,11 +107,14 @@ type JSON = dict[str, object]
 
 
 class Call(NamedTuple):
-    """One tool call. `server` is the name Claude Code shows (`claude mcp list`); `""` means a built-in tool."""
+    """One tool call. `server` is the name Claude Code shows (`claude mcp list`); `""` means a built-in tool.
+    `profile` (a profile name or CLAUDE_CONFIG_DIR path) pins the call to one profile in a `Client`; a `Worker`
+    ignores it, since a worker is one profile."""
 
     server: str
     tool: str
     input: ToolInput
+    profile: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

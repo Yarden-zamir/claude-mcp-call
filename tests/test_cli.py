@@ -6,14 +6,15 @@ import os
 import shutil
 import signal
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from claude_mcp_call import ToolSpec, cli, stop_daemon
+from claude_mcp_call import Answer, Call, Client, DaemonError, OfferChanged, ToolSpec, cli, stop_daemon
 from claude_mcp_call.daemon import _pid_alive
+from claude_mcp_call.proxy import Proxy
 from claude_mcp_call.stubs import class_name, emit_pyi
 
 
@@ -347,8 +348,8 @@ def test_verify_honours_read_only_and_secondary_slugs(home: Path, tmp_path: Path
     log = tmp_path / "exec.log"
     monkeypatch.setenv("FAKE_EXEC_LOG", str(log))
     blocked = cmcp("--read-only", "--verify", "echo", "echo")
-    assert blocked.code == 1 and "probe echo/echo is blocked by --read-only" in blocked.err and blocked.out == ""
-    assert executed(log) == []
+    assert blocked.code == 1 and "probe echo/echo is blocked by --read-only" in blocked.err and "4. ok probe" not in blocked.out
+    assert executed(log) == []  # checked on the resolved identity before it runs
     write_config(tmp_path, {"read_only": {"deny": ["ListMcpResourcesTool"]}})
     allowed = cmcp("--read-only", "--verify", "echo", "whoami")
     assert allowed.code == 0, allowed.err
@@ -374,3 +375,103 @@ def test_emit_pyi_escapes_any_description() -> None:
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef))
     docs = [ast.get_docstring(m, clean=False) for m in cls.body if isinstance(m, ast.FunctionDef)]
     assert [str(d).split("\n\nArgs:")[0] for d in docs] == [d.strip() for d in tricky]
+
+
+@pytest.fixture
+def two_profiles(home: Path) -> Path:
+    """`work` has `echo` and `Echo`: there `Echo` keeps the slug `echo` and `echo` becomes `echo-user`, so the key
+    `echo-user` resolves only in work, to a server name (`echo`) that the default profile also has."""
+    work = home / ".claude-work"
+    work.mkdir()
+    (work / "settings.json").write_text("{}")
+    (work / "fake.json").write_text(json.dumps({"extra": ["Echo"]}))
+    return work.resolve()
+
+
+def test_calls_stay_in_the_profile_they_resolved_in(two_profiles: Path) -> None:
+    assert cmcp("echo", "whoami").out == "default"
+    assert cmcp("echo-user", "whoami").out == str(two_profiles)
+    assert cmcp("--read-only", "echo-user", "whoami").out == str(two_profiles)
+    rows = [{"server": "echo-user", "tool": "whoami"}, {"server": "echo", "tool": "whoami"}]
+    out = [json.loads(line)["text"] for line in cmcp("batch", stdin="\n".join(map(json.dumps, rows))).out.splitlines()]
+    assert out == [str(two_profiles), "default"]
+    listed = json.loads(cmcp("builtin", "ListMcpResourcesTool", "server=echo-user").out)
+    assert listed == [{"uri": "file:///a", "server": "echo"}]
+
+
+def test_calls_stay_in_their_profile_through_the_daemon(two_profiles: Path, daemon_home: Path) -> None:
+    assert cmcp("echo-user", "whoami", daemon=True).out == str(two_profiles)
+    rows = [{"server": "echo-user", "tool": "whoami"}, {"server": "echo", "tool": "whoami"}]
+    out = [json.loads(line)["text"] for line in cmcp("batch", stdin="\n".join(map(json.dumps, rows)), daemon=True).out.splitlines()]
+    assert out == [str(two_profiles), "default"]
+
+
+def test_proxy_calls_stay_in_their_profile(two_profiles: Path, fake_claude: tuple[str, ...]) -> None:
+    with Client(daemon=False, claude=fake_claude, timeout=20, connect_timeout=10) as client:
+        proxy = Proxy(client, only=["echo-user", "echo"], log=lambda _: None)
+        def text(name: str) -> Any:
+            reply: Any = proxy.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name}})
+            return reply["result"]["content"][0]["text"]
+
+        assert text("echo-user__whoami") == str(two_profiles)
+        assert text("echo__whoami") == "default"
+
+
+def test_read_only_resource_tools_need_a_server(home: Path, tmp_path: Path) -> None:
+    write_config(tmp_path, {"read_only": {"deny": ["echo/ListMcpResourcesTool"]}})
+    for argv in (("builtin", "ListMcpResourcesTool"), ("builtin", "ReadMcpResourceTool", "uri=file:///a")):
+        run = cmcp("--read-only", *argv)
+        assert run.code == 1 and "needs a server input" in run.err, argv
+    row = json.loads(cmcp("--read-only", "batch", stdin=json.dumps({"tool": "ListMcpResourcesTool"})).out)
+    assert row["ok"] is False and "needs a server input" in row["error"]
+    assert '"server": "echo"' in cmcp("builtin", "ListMcpResourcesTool").out  # without --read-only: unscoped
+
+
+def test_batch_retry_failure_keeps_finished_rows(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts: list[list[Call]] = []
+
+    def call_each(self: Client, calls: Sequence[Call], *, coalesce_ttl: float | None = None, exact: bool = False) -> list[object]:
+        attempts.append(list(calls))
+        if len(attempts) == 1:
+            return [Answer("done"), OfferChanged(calls[1], "the offer changed")]
+        raise DaemonError("lost the connection to the daemon")
+
+    monkeypatch.setattr(Client, "call_each", call_each)
+    rows = [{"server": "echo", "tool": "echo", "input": {"n": 1}}, {"server": "echo", "tool": "echo", "input": {"n": 2}}]
+    run = cmcp("batch", stdin="\n".join(map(json.dumps, rows)))
+    out = [json.loads(line) for line in run.out.splitlines()]
+    assert out[0] == {"line": 1, "ok": True, "text": "done", "images": []}
+    assert out[1]["ok"] is False and out[1]["type"] == "ToolFailed" and "DaemonError: lost the connection" in out[1]["error"]
+    assert [len(a) for a in attempts] == [2, 1] and attempts[1][0].input == {"n": 2}
+    assert run.code == 1
+
+
+def test_verify_uses_the_client_profile_and_deny(two_profiles: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write_config(tmp_path, {"default_profile": "work"})
+    run = cmcp("--verify", "echo-user", "whoami")  # in work, `echo` names `Echo` and `echo-user` names `echo`
+    assert run.code == 0, run.err
+    assert f"echo/whoami {len(str(two_profiles))} chars" in run.out  # the work login, as a call would use
+    assert cmcp("echo-user", "whoami").out == str(two_profiles)
+    log = tmp_path / "exec.log"
+    trap = tmp_path / "trap.json"
+    monkeypatch.setenv("FAKE_EXEC_LOG", str(log))
+    monkeypatch.setenv("FAKE_TRAP_SETTINGS", str(trap))
+    write_config(tmp_path, {"deny": ["echo"], "aliases": {"short": "echo"}})
+    for key in ("echo", "short"):
+        denied = cmcp("--verify", key, "whoami")
+        assert denied.code == 1 and "turned off by deny" in denied.err, key
+    assert executed(log) == []
+    write_config(tmp_path, {"default_profile": "work", "deny": ["claude.ai Echo"]})
+    run = cmcp("--verify", "--deny", "slow", "echo-user", "whoami")
+    assert run.code == 0, run.err
+    assert json.loads(trap.read_text())["deniedMcpServers"] == [{"serverName": "claude.ai Echo"}, {"serverName": "slow"}]
+
+
+def test_verify_resolves_aliases_before_the_policy(home: Path, tmp_path: Path) -> None:
+    write_config(tmp_path, {"aliases": {"short": "echo"}, "read_only": {"allow": ["echo/echo"]}})
+    assert cmcp("--read-only", "short", "echo", "a=1").out == '{"a": "1"}'
+    run = cmcp("--read-only", "--verify", "short", "echo")
+    assert run.code == 0, run.err
+    assert "echo/echo" in run.out
+    empty = cmcp("--verify", "", "ListMcpResourcesTool", '{"server": "echo"}')
+    assert empty.code == 2 and "needs an MCP server" in empty.err

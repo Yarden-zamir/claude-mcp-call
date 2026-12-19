@@ -71,3 +71,24 @@ Temporary `XDG_CACHE_HOME` (own daemon), default profile, real Claude Code, Slac
 - `CMCP_MCP_TOKEN` is dropped from the daemon's and every worker's environment (`engine.PRIVATE_VARS`).
 - `emit-pyi` writes docstrings as `repr` literals; `doctor` runs `claude --version` with the daemon's scrubbed
   environment and fails the check on a non-zero exit or a timeout.
+
+## Review round 2 changes
+
+- **Profiles:** `Call` has an optional `profile` (name or folder). A resolved call carries its entry's profile folder
+  through dispatch, resource calls and retries (CLI, batch and proxy), and `Hub._route` resolves it in that profile
+  only. A key that resolves in `work` to a server name the default profile also has now runs in `work`. The
+  daemon protocol is now 3 (per-call `profile` on the wire).
+- **Unscoped resource tools:** in read-only mode `ListMcpResourcesTool` / `ReadMcpResourceTool` need a `server`
+  input (builtin and batch), because an unscoped listing would reach servers the policy denies. `cmcp --read-only
+  resources` already lists server by server.
+- **`--verify`:** a probe must name an MCP server (built-in and resource probes are refused before startup). The
+  profile comes from `--profile`, else `default_profile`, else `~/.claude`, like a client's default. `deny` merges the
+  config's `deny` with `--deny`, and applies to the trap prompt's `--settings` too. A probe of a denied server (or of
+  an alias whose target is denied) fails before startup. The policy runs on the resolved server and canonical tool,
+  before dispatch, so aliases and `<server>/<tool>` allow globs count.
+- **Batch retries:** only rows retried after `OfferChanged` take the retry's outcome or failure; finished rows keep
+  their answers.
+- **HTTP:** `Host` must be exactly a loopback authority (`127.0.0.1`, `localhost` or `[::1]`, optional port 1-65535)
+  and `Origin` exactly `http(s)://<that>[:port]`: user info, paths, queries, fragments and suffixes are 403. `DELETE`
+  shares the session and `MCP-Protocol-Version` checks, so a bad header is 400 and the session stays. `close()`
+  shuts down every accepted keep-alive connection, and requests that arrive while closing get 503.

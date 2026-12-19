@@ -354,6 +354,8 @@ def main() -> None:
         return
     if "--input-format" not in argv:
         # One-shot prompt mode (the trap check): send one model request and stop.
+        if os.environ.get("FAKE_TRAP_SETTINGS"):
+            Path(os.environ["FAKE_TRAP_SETTINGS"]).write_text(argv[argv.index("--settings") + 1])
         if TRAP_HELPER_PIDFILE:
             helper = subprocess.Popen(["sleep", "60"], stdin=subprocess.DEVNULL)
             Path(TRAP_HELPER_PIDFILE).write_text(str(helper.pid))

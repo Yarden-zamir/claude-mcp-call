@@ -32,6 +32,7 @@ class StubBackend:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, dict[str, object], bool]] = []
+        self.profiles: list[str | None] = []  # the profile each call was pinned to
         self.offer_changes = 0
         self.keys = {"chat": CHAT, "docs": DOCS}
 
@@ -62,9 +63,10 @@ class StubBackend:
         return self._specs(self._name(server))
 
     def call(self, server: str, tool: str, input: Mapping[str, object] | None = None, *,
-             coalesce_ttl: float | None = None, exact: bool = False) -> Answer:
+             coalesce_ttl: float | None = None, exact: bool = False, profile: str | None = None) -> Answer:
         args = dict(input or {})
         self.calls.append((server, tool, args, exact))
+        self.profiles.append(profile)
         if server:
             server = self._name(server, exact)
         if tool in ("ListMcpResourcesTool", "ReadMcpResourceTool"):
@@ -140,6 +142,7 @@ def test_multiple_servers_and_builtins_are_prefixed() -> None:
     assert result["isError"] is False
     assert json.loads(result["content"][0]["text"]) == {"server": DOCS, "tool": "search", "input": {"q": 1}}
     assert backend.calls[-1] == (DOCS, "search", {"q": 1}, True)  # dispatched to the exact server name
+    assert backend.profiles[-1] == str(PROFILE.path)  # ... in the profile it resolved in
     # Without --only: every connected server by slug; a built-in counts as one more source.
     everything = Proxy(backend, builtins=["WebFetch", "ListMcpResourcesTool"])
     listed = names(everything)
@@ -202,6 +205,7 @@ def test_resources_route_to_their_server() -> None:
     text = rpc(proxy, "resources/read", {"uri": "shared://x"})["result"]
     assert text == {"contents": [{"uri": "shared://x", "mimeType": "text/plain", "text": f"body of {CHAT}"}]}
     assert backend.calls[-1] == ("", "ReadMcpResourceTool", {"server": CHAT, "uri": "shared://x"}, True)
+    assert set(backend.profiles) == {str(PROFILE.path)}  # every listing and read was pinned to its profile
     blob = rpc(Proxy(backend, only=["chat", "docs"]), "resources/read", {"uri": "docs://b"})["result"]  # lists first
     assert blob == {"contents": [{"uri": "docs://b", "mimeType": "application/octet-stream", "blob": "AAE="}]}
     assert rpc(proxy, "resources/read", {"uri": "nowhere://"})["error"]["code"] == -32002
@@ -353,10 +357,13 @@ def test_streamable_http_session_flow(http_proxy: HttpProxy) -> None:
 
 def test_http_rejects_foreign_host_origin_and_bad_bodies(http_proxy: HttpProxy) -> None:
     init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
-    for host in ("evil.example:80", "127.0.0.2:80", "127.1", "localhost.evil:1"):
+    for host in ("evil.example:80", "127.0.0.2:80", "127.1", "localhost.evil:1", "127.0.0.1:80evil", "127.0.0.1:99999",
+                 "user@127.0.0.1", "127.0.0.1.evil", "[::1]x", "localhost:", "127.0.0.1:80/x", "127.0.0.1:0", ""):
         assert post(http_proxy, init, {"Host": host})[0] == 403, host
     for origin in ("https://evil.example", "null", "http://127.0.0.2:3000", "http://localhost:abc", "file://", "localhost",
-                   "http://localhost/path", "chrome-extension://abc", ""):
+                   "http://localhost/path", "chrome-extension://abc", "", "http://user@localhost", "http://user:pw@127.0.0.1",
+                   "http://localhost?x=1", "http://localhost#f", "http://localhost:99999", "http://localhost:80/",
+                   "http://localhost:3000@evil.example", "http://[::1]x"):
         status, headers, _ = post(http_proxy, init, {"Origin": origin})
         assert status == 403 and "Mcp-Session-Id" not in headers, origin
     assert post(http_proxy, init, {"Origin": "http://localhost:3000"})[0] == 200
@@ -384,6 +391,42 @@ def test_http_protocol_version_header(http_proxy: HttpProxy) -> None:
     assert status == 400 and "unsupported MCP-Protocol-Version" in body["error"]["message"]
     failed = post(http_proxy, {"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": []})
     assert failed[0] == 200 and "error" in failed[2] and "Mcp-Session-Id" not in failed[1]  # no session from an error
+
+
+def test_delete_checks_the_protocol_version_first(http_proxy: HttpProxy) -> None:
+    _, headers, _ = post(http_proxy, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+    sid = headers["Mcp-Session-Id"]
+    ping = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+    for version in ("2025-03-26", "1999-01-01"):
+        assert post(http_proxy, None, {"Mcp-Session-Id": sid, "MCP-Protocol-Version": version}, method="DELETE")[0] == 400
+    assert post(http_proxy, None, {}, method="DELETE")[0] == 400  # no session id
+    assert post(http_proxy, ping, {"Mcp-Session-Id": sid})[0] == 200  # still usable
+    assert post(http_proxy, None, {"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"}, method="DELETE")[0] == 200
+    assert post(http_proxy, ping, {"Mcp-Session-Id": sid})[0] == 404
+
+
+def test_close_ends_persistent_connections() -> None:
+    server = HttpProxy(Proxy(StubBackend(), only=["chat"]), "127.0.0.1", 0).start()
+    conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    conn.request("POST", "/mcp", body, {"Content-Type": "application/json"})
+    response = conn.getresponse()
+    sid = response.getheader("Mcp-Session-Id")
+    response.read()
+    assert response.status == 200 and sid and not response.will_close  # kept alive
+    server.close()
+    status: int | None
+    try:
+        conn.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+                     {"Content-Type": "application/json", "Mcp-Session-Id": sid})
+        status = conn.getresponse().status
+    except (http.client.HTTPException, OSError):
+        status = None
+    finally:
+        conn.close()
+    assert status != 200
+    with pytest.raises(OSError):
+        http.client.HTTPConnection("127.0.0.1", server.port, timeout=5).request("GET", "/mcp")
 
 
 def test_http_bearer_token() -> None:

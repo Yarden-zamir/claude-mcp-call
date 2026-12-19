@@ -80,8 +80,10 @@ class _Trap:
 
 
 def _check_trap(trap: _Trap, config_dir: Path | None, claude: Sequence[str], say: Callable[[str], None],
-                report: VerifyReport) -> None:
-    settings = json.dumps({"env": settings_env(trap.url, loopback_no_proxy()), "disableAllHooks": True})
+                report: VerifyReport, *, deny: Sequence[str] = ()) -> None:
+    # The same denied servers as the worker: a server the user turned off never starts, not even for the trap.
+    settings = json.dumps({"env": settings_env(trap.url, loopback_no_proxy()), "disableAllHooks": True,
+                           "deniedMcpServers": [{"serverName": name} for name in dict.fromkeys(deny)]})
     started = time.monotonic()
     # Its own session, so everything it starts (MCP servers, helpers) is one group that ends with it.
     prompt = subprocess.Popen([*claude, "-p", "say hi", "--model", "haiku", "--tools", "", "--no-session-persistence",
@@ -129,13 +131,21 @@ def verify(probe: Call | None = None, *, config_dir: str | os.PathLike[str] | No
            connect_timeout: float = 30.0, claude: Sequence[str] = ("claude",), say: Callable[[str], None] = print,
            env: Mapping[str, str] | None = None, config: Config | None = None,
            policy: ReadOnlyPolicy | None = None) -> VerifyReport:
-    """Run the self-test. Raises VerifyFailed, ModelWasCalled or ToolFailed; returns the passed checks. With an
-    enabled `policy` (`--read-only`), a probe the policy blocks fails before anything starts, and the resource
-    listing runs only when the policy permits it for the probe's server."""
+    """Run the self-test. Raises VerifyFailed, ModelWasCalled or ToolFailed; returns the passed checks.
+
+    `deny` adds to the config's `deny`, as a client's does; denied servers start neither for the trap nor for the
+    worker. A probe names an MCP server (an alias, slug or name, resolved like a client resolves it) and a tool. With
+    an enabled `policy` (`--read-only`) the probe is checked on its resolved server and canonical tool before it
+    runs, and the resource listing runs only when the policy permits it for that server."""
     report = VerifyReport()
     policy = policy or ReadOnlyPolicy(enabled=False)
-    if probe is not None and not (verdict := policy.classify(probe.tool, [probe.server])):
-        raise VerifyFailed(f"probe {probe.server}/{probe.tool} is blocked by --read-only ({verdict.reason})")
+    deny = sorted({*deny, *(config.deny if config else ())})
+    if probe is not None:
+        if not probe.server or not probe.tool:
+            raise VerifyFailed("a probe needs an MCP server and a tool (built-in and resource probes are not supported)")
+        target = config.aliases.get(probe.server, probe.server) if config else probe.server
+        if probe.server in deny or target in deny:
+            raise VerifyFailed(f"probe server {probe.server!r} is turned off by deny ({', '.join(deny)})")
     profile = Path(config_dir).expanduser().resolve() if config_dir else None  # the trap and worker run elsewhere
 
     def ok(line: str) -> None:
@@ -144,7 +154,7 @@ def verify(probe: Call | None = None, *, config_dir: str | os.PathLike[str] | No
 
     trap = _Trap()
     try:
-        _check_trap(trap, profile, claude, ok, report)
+        _check_trap(trap, profile, claude, ok, report, deny=deny)
         # A hostile parent environment: model API on the trap, nested-session markers, an inherited profile.
         base = dict(os.environ if env is None else env) | {
             "ANTHROPIC_BASE_URL": trap.url, "CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "cli",
@@ -196,7 +206,7 @@ def verify(probe: Call | None = None, *, config_dir: str | os.PathLike[str] | No
                 name = probe_server(key, worker.servers(), config, profile)
                 spec = worker.schema(name, probe.tool)
                 tool = spec.name if spec is not None else probe.tool
-                if not (verdict := policy.classify(tool, [key, name])):  # checked again on the resolved identity
+                if not (verdict := policy.classify(tool, [key, name])):  # the resolved identity, before it runs
                     raise VerifyFailed(f"probe {name}/{tool} is blocked by --read-only ({verdict.reason})")
                 probe = Call(name, tool, probe.input)
                 listing = "ListMcpResourcesTool skipped (blocked by --read-only)"

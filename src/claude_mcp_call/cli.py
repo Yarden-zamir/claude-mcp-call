@@ -320,12 +320,13 @@ def _summary(text: str, width: int = 90) -> str:
 
 
 def _call(client: Client, call: Call) -> Answer:
-    """A call bound to its exact server name (and a resource tool's exact `server` input): an alias or slug that
-    changes meaning after authorization cannot reroute it. `OfferChanged` (nothing ran) is tried once more."""
+    """A call bound to its exact server name (and a resource tool's exact `server` input) in the profile folder it
+    was resolved in: an alias, slug or another profile can never take it over. `OfferChanged` (nothing ran) is
+    tried once more, bound the same way."""
     try:
-        return client.call(call.server, call.tool, call.input, exact=True)
+        return client.call(call.server, call.tool, call.input, exact=True, profile=call.profile)
     except OfferChanged:
-        return client.call(call.server, call.tool, call.input, exact=True)
+        return client.call(call.server, call.tool, call.input, exact=True, profile=call.profile)
 
 
 class Resolver:
@@ -357,20 +358,31 @@ class Resolver:
                 return "", spec
         raise RegistryError(f"built-in tool {tool!r} is not offered (enable it with --builtin {tool})")
 
-    def authorize(self, policy: ReadOnlyPolicy, key: str, server: str, spec: ToolSpec, input: Mapping[str, object]) -> Call:
+    def authorize(self, policy: ReadOnlyPolicy, key: str, server: str, spec: ToolSpec, input: Mapping[str, object], *,
+                  complete: bool = True) -> Call:
         """The exact call to dispatch, after the read-only check on the canonical tool name, the key and the full
-        server name. A resource tool's `server` input is resolved and checked the same way."""
+        server name, pinned to the profile the key resolved in. A resource tool's `server` input is resolved,
+        checked and pinned the same way; in read-only mode it is required, because an unscoped listing would reach
+        servers the policy denies. `complete=False` checks only the tool (before its input is known)."""
         verdict = policy.classify(spec.name, [key, server] if server else [])
         if not verdict:
             raise ToolFailed(Call(key, spec.name, dict(input)), f"{spec.name} is blocked by --read-only ({verdict.reason})")
-        target = input.get("server")
-        if not server and spec.name in RESOURCE_TOOLS and isinstance(target, str) and target:
-            entry = self.entry(target)
-            verdict = policy.classify(spec.name, [target, entry.name])
-            if not verdict:
-                raise ToolFailed(Call("", spec.name, dict(input)), f"{spec.name} on {target} is blocked by --read-only ({verdict.reason})")
-            input = {**input, "server": entry.name}
-        return Call(server, spec.name, dict(input))
+        profile = str(self.entry(key).profile.path) if server else None
+        if complete and not server and spec.name in RESOURCE_TOOLS:
+            target = input.get("server")
+            if isinstance(target, str) and target:
+                entry = self.entry(target)
+                verdict = policy.classify(spec.name, [target, entry.name])
+                if not verdict:
+                    raise ToolFailed(Call("", spec.name, dict(input)),
+                                     f"{spec.name} on {target} is blocked by --read-only ({verdict.reason})")
+                input = {**input, "server": entry.name}
+                profile = str(entry.profile.path)
+            elif policy.enabled:
+                raise ToolFailed(Call("", spec.name, dict(input)),
+                                 f"{spec.name} needs a server input (server=<name>) in read-only mode, so the policy can "
+                                 "check that server; `cmcp --read-only resources` lists server by server")
+        return Call(server, spec.name, dict(input), profile)
 
 
 def run_call(ctx: Context, server: str, tool: str, tokens: Sequence[str]) -> int:
@@ -380,7 +392,7 @@ def run_call(ctx: Context, server: str, tool: str, tokens: Sequence[str]) -> int
         name, spec = resolver.target(server, tool)
         meta["server"] = name or server
         policy = ctx.policy()
-        resolver.authorize(policy, server, name, spec, {})  # refuse a blocked tool before reading its input
+        resolver.authorize(policy, server, name, spec, {}, complete=False)  # refuse a blocked tool before reading input
         input = parse_tool_args(tokens, spec.input_schema, ctx.stdin)
         missing = missing_required(spec.input_schema, input)
         if missing:
@@ -395,6 +407,14 @@ def run_call(ctx: Context, server: str, tool: str, tokens: Sequence[str]) -> int
     except FAILURES as exc:
         return render_failure(ctx, exc, meta)
     return render_answer(ctx, answer, meta)
+
+
+def _call_each(client: Client, calls: Sequence[Call]) -> list[Answer | ToolFailed]:
+    """Bound calls in parallel; a request that fails as a whole (a lost daemon) fails each of these calls."""
+    try:
+        return client.call_each(calls, exact=True)
+    except FAILURES as exc:
+        return [ToolFailed(c, f"{type(exc).__name__}: {exc}") for c in calls]
 
 
 def _resource_call(ctx: Context, tool: str, key: str | None, input: Mapping[str, object]) -> Call:
@@ -652,14 +672,13 @@ def cmd_batch(ctx: Context, ns: argparse.Namespace) -> int:
         results[i] = base
         runnable.append((i, call))
     if runnable:
-        try:
-            outcomes: list[Answer | ToolFailed] = client.call_each([c for _, c in runnable], exact=True)
-            retry = [n for n, o in enumerate(outcomes) if isinstance(o, OfferChanged)]  # nothing ran: once more
-            if retry:
-                for n, outcome in zip(retry, client.call_each([runnable[n][1] for n in retry], exact=True), strict=True):
-                    outcomes[n] = outcome
-        except FAILURES as exc:
-            outcomes = [ToolFailed(c, f"{type(exc).__name__}: {exc}") for _, c in runnable]
+        outcomes = _call_each(client, [c for _, c in runnable])
+        retry = [n for n, o in enumerate(outcomes) if isinstance(o, OfferChanged)]  # nothing ran: once more
+        if retry:
+            # Only the retried rows take the retry's outcome (or its failure); finished rows keep theirs, so a caller
+            # never repeats a write that already ran.
+            for n, outcome in zip(retry, _call_each(client, [runnable[n][1] for n in retry]), strict=True):
+                outcomes[n] = outcome
         for (i, call), outcome in zip(runnable, outcomes, strict=True):
             if isinstance(outcome, ToolFailed):
                 results[i] |= {"ok": False, "error": outcome.reason, "type": type(outcome).__name__}
@@ -896,9 +915,14 @@ def run_verify(ctx: Context, rest: Sequence[str]) -> int:
     if len(rest) not in (0, 2, 3):
         raise UsageError("--verify takes nothing, or a server and a tool (and a JSON input)")
     probe = Call(rest[0], rest[1], _json_object(rest[2], "the probe input") if len(rest) == 3 else {}) if rest else None
+    if probe is not None and not probe.server:
+        raise UsageError("--verify needs an MCP server for its probe (built-in and resource probes are not supported)")
     try:
         config = ctx.config()
-        config_dir = resolve_profile(ctx.args.profile, discover_profiles(config), config).path if ctx.args.profile else None
+        # The client's profile choice: --profile, else the configured default_profile, else ~/.claude.
+        config_dir = None
+        if ctx.args.profile or config.default_profile:
+            config_dir = resolve_profile(ctx.args.profile, discover_profiles(config), config).config_dir
         verify(probe, config_dir=config_dir, deny=ctx.args.deny, connect_timeout=ctx.args.connect_timeout,
                claude=claude_command(), say=ctx.print, config=config, policy=ctx.policy())
     except FAILURES as exc:

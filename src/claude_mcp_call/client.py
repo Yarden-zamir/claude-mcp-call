@@ -103,7 +103,7 @@ class Client:
         """Run `calls` in parallel (one turn per profile). A failed call gives a ToolFailed in its place. With
         `exact`, each server (and a resource tool's `server` input) must be an exact server name, never an alias or
         slug, so a call authorized for one server cannot be rerouted to another."""
-        calls = [Call(c.server, c.tool, dict(c.input)) for c in calls]
+        calls = [Call(c.server, c.tool, dict(c.input), None if c.profile is None else os.fspath(c.profile)) for c in calls]
         if not calls:
             return []
         ttl = self._ttl(coalesce_ttl)
@@ -126,8 +126,10 @@ class Client:
         return out
 
     def call(self, server: str, tool: str, input: ToolInput | None = None, *, coalesce_ttl: float | None = None,
-             exact: bool = False) -> Answer:
-        return self.call_many([Call(server, tool, dict(input or {}))], coalesce_ttl=coalesce_ttl, exact=exact)[0]
+             exact: bool = False, profile: str | None = None) -> Answer:
+        """One call. `exact` takes `server` as an exact name; `profile` (a name or path, such as a resolved
+        `ServerEntry.profile.path`) pins it to one profile."""
+        return self.call_many([Call(server, tool, dict(input or {}), profile)], coalesce_ttl=coalesce_ttl, exact=exact)[0]
 
     def builtin(self, tool: str, input: ToolInput | None = None, *, coalesce_ttl: float | None = None) -> Answer:
         """A Claude Code built-in (enabled with `builtin_tools`, or the MCP resource tools)."""

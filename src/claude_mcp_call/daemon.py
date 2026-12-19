@@ -77,7 +77,7 @@ __all__ = [
     "stop_daemon",
 ]
 
-PROTOCOL = 2  # 2: `exact` routing and the `resolve` method
+PROTOCOL = 3  # 2: `exact` routing and `resolve`; 3: per-call `profile`
 try:
     VERSION = importlib.metadata.version("claude-mcp-call")
 except importlib.metadata.PackageNotFoundError:
@@ -235,12 +235,17 @@ def _num(value: object, where: str) -> float:
 
 
 def encode_call(call: Call) -> dict[str, object]:
-    return {"server": call.server, "tool": call.tool, "input": dict(call.input)}
+    out: dict[str, object] = {"server": call.server, "tool": call.tool, "input": dict(call.input)}
+    if call.profile is not None:
+        out["profile"] = call.profile
+    return out
 
 
 def decode_call(data: object) -> Call:
     raw = _obj(data, "call")
-    return Call(_str(raw.get("server", ""), "call.server"), _str(raw.get("tool"), "call.tool"), _obj(raw.get("input", {}), "call.input"))
+    profile = raw.get("profile")
+    return Call(_str(raw.get("server", ""), "call.server"), _str(raw.get("tool"), "call.tool"), _obj(raw.get("input", {}), "call.input"),
+                _str(profile, "call.profile") if profile is not None else None)
 
 
 def encode_outcome(outcome: Answer | ToolFailed) -> dict[str, object]:
@@ -1131,7 +1136,10 @@ class Hub:
 
     def _route(self, call: Call, options: Options, exact: bool = False) -> tuple[Profile, Call]:
         """The profile and the exact call (real server name) for a call whose server is an alias, slug or name.
-        A built-in call runs in the given or default profile; a resource call routes by its `server` input."""
+        A built-in call runs in the given or default profile; a resource call routes by its `server` input. A call
+        with `profile` is resolved in that profile only (an entry's profile path keeps a resolved call there)."""
+        if call.profile is not None:
+            options = replace(options, profile=call.profile)
         if call.server:
             entry = self._resolve(call.server, options, exact)
             return entry.profile, Call(entry.name, call.tool, call.input)
@@ -1141,7 +1149,7 @@ class Hub:
             return entry.profile, Call("", call.tool, {**call.input, "server": entry.name})
         profile = self._profile(options.profile)
         self._discover([profile], options, strict=True)
-        return profile, call
+        return profile, Call(call.server, call.tool, call.input)
 
     # -- calls --
 
