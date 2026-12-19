@@ -22,7 +22,7 @@ Templates (`{{...}}`) are a tiny expression language, never `eval`: names (`ts`,
 lists), `a or b` (the first non-empty value), parentheses, and filters after `|`: `lower`, `upper`, `strip`, `nodot`,
 `int`, `float`, `str`, `json`, `len`, `first`, `last`, `join:SEP`, `split:SEP`, `default:VALUE`, `replace:OLD:NEW`,
 `truncate:N`, `urlencode`. Built-ins: `now` (ISO UTC), `epoch`, `today`, `days_ago:N`, `epoch_ago:SECONDS`,
-`iso_ago:SECONDS`, `cursor` and `floor`. A string that is exactly one `{{expr}}` keeps the value's type (a list stays a
+`days_ahead:N`, `iso_ago:SECONDS`, `cursor` and `floor`. A string that is exactly one `{{expr}}` keeps the value's type (a list stays a
 list); otherwise values are joined into the text.
 
 Filters: `field = value`, `!=`, `>`, `>=`, `<`, `<=` (numbers when both sides are numbers), `~` / `!~` (regex search),
@@ -143,7 +143,7 @@ class Scope:
         if builtin is not _NOTHING:
             return builtin
         if arg is not None:
-            raise ExtractError(f"{name}:{arg} is not a built-in (built-ins with an argument: days_ago, epoch_ago, iso_ago)")
+            raise ExtractError(f"{name}:{arg} is not a built-in (built-ins with an argument: days_ago, days_ahead, epoch_ago, iso_ago)")
         head, _, rest = name.partition(".")
         if head == "record":
             return lookup(self.record, rest)
@@ -164,14 +164,15 @@ class Scope:
                 return self.cursor
             case "floor":
                 return self.floor
-            case "days_ago" | "epoch_ago" | "iso_ago":
+            case "days_ago" | "days_ahead" | "epoch_ago" | "iso_ago":
                 amount = to_number(arg)
                 if amount is None and arg:  # days_ago:params.days
                     amount = to_number(self.name(arg))
                 if amount is None:
                     raise ExtractError(f"{name} needs a number: {name}:N")
-                if name == "days_ago":
-                    return (datetime.fromtimestamp(now) - timedelta(days=amount)).strftime("%Y-%m-%d")
+                if name in ("days_ago", "days_ahead"):
+                    days = amount if name == "days_ago" else -amount
+                    return (datetime.fromtimestamp(now) - timedelta(days=days)).strftime("%Y-%m-%d")
                 if name == "epoch_ago":
                     return str(int(now - amount))
                 return datetime.fromtimestamp(now - amount, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")

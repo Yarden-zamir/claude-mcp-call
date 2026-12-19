@@ -979,7 +979,7 @@ def _watch_args(p: argparse.ArgumentParser) -> None:
     m.add_argument("--follow", action="store_true", help="run until stopped, one NDJSON batch per line")
     m.add_argument("--once", action="store_true", help="poll once against the saved state")
     m.add_argument("--exit-nonzero-on-changes", action="store_true", help="--once: exit 5 when something changed")
-    m.add_argument("--state", metavar="FILE", help="state file (default with --follow/--once: watches/NAME.json)")
+    m.add_argument("--state", metavar="FILE", help="state file (default: watches/NAME.json, or NAME-HASH.json for a recipe or ad hoc)")
     m.add_argument("--name", metavar="NAME", help="name of an ad-hoc watch (state file and payloads)")
     m.add_argument("--since", metavar="WHEN", help="report records after this (2h, an epoch, an ISO time); default: now")
     m.add_argument("--interval", metavar="S", help="seconds between polls (default: the recipe's, else 10)")
@@ -1097,8 +1097,6 @@ def cmd_watch(ctx: Context, ns: argparse.Namespace) -> int:
             built = build_watch(spec=_adhoc_spec(ctx, ns, target[0], target[1], target[2:]), overrides=overrides, filters=filters)
         else:
             raise UsageError("nothing to watch: cmcp watch @recipe | NAME | SERVER TOOL (see cmcp watch --help, --list)")
-        if built.options.state is None and ns.name and (built.options.follow or built.options.once):
-            built.options.state = None  # the ad-hoc --name already names the state file
         return run_watch(built, client=ctx.client(), out=ctx.out, err=ctx.err, pretty=ctx.tty,
                          policy=ReadOnlyPolicy.from_config(ctx.config()), strict=bool(ctx.args.read_only),
                          coalesce_ttl=ns.coalesce_ttl)

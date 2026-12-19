@@ -4,15 +4,18 @@ import http.server
 import io
 import json
 import re
+import subprocess
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from claude_mcp_call import Answer, Call, ToolFailed, cli
 from claude_mcp_call.policy import ReadOnlyPolicy
+from claude_mcp_call.registry import RegistryError
 from claude_mcp_call.watch import (
     EXIT_CHANGES,
     EXIT_FAILED,
@@ -23,6 +26,7 @@ from claude_mcp_call.watch import (
     Options,
     Watcher,
     WatchError,
+    WatchFailed,
     WatchSpecError,
     batch_payload,
     build_watch,
@@ -39,12 +43,26 @@ ROOT = Path(__file__).resolve().parent.parent
 RECIPES = ROOT / "examples" / "recipes"
 
 
-class FakeClient:
-    """`call_each` answered by a handler; records every call."""
+@dataclass
+class FakeProfile:
+    path: str
 
-    def __init__(self, handler: Callable[[Call], str | ToolFailed]):
+
+@dataclass
+class FakeEntry:
+    name: str
+    profile: FakeProfile
+
+
+class FakeClient:
+    """`call_each` answered by a handler; records every call. `servers` maps keys to exact names (per profile with
+    "profile/key" keys); a key it lacks fails to resolve. Without it, every key resolves to `full:<key>`."""
+
+    def __init__(self, handler: Callable[[Call], str | ToolFailed], servers: Mapping[str, str] | None = None):
         self.handler = handler
+        self.servers = servers
         self.calls: list[tuple[Call, float | None, bool]] = []
+        self.resolved: list[tuple[str, str | None]] = []
         self.closed = False
 
     def call_each(self, calls: Sequence[Call], *, coalesce_ttl: float | None = None, exact: bool = False) -> list[Answer | ToolFailed]:
@@ -55,8 +73,15 @@ class FakeClient:
             out.append(result if isinstance(result, ToolFailed) else Answer(result))
         return out
 
-    def resolve(self, key: str) -> SimpleNamespace:
-        return SimpleNamespace(name=f"full:{key}", profile=SimpleNamespace(path="/profiles/default"))
+    def resolve(self, key: str, *, profile: str | None = None) -> FakeEntry:
+        self.resolved.append((key, profile))
+        path = f"/profiles/{profile or 'default'}"
+        if self.servers is None:
+            return FakeEntry(f"full:{key}", FakeProfile(path))
+        name = self.servers.get(f"{profile}/{key}" if profile else key)
+        if name is None:
+            raise RegistryError(f"no server {key!r} in profile {profile or 'default'}")
+        return FakeEntry(name, FakeProfile(path))
 
     def close(self) -> None:
         self.closed = True
@@ -538,9 +563,13 @@ def test_once_keeps_state_and_exit_nonzero_on_changes(tmp_path: Path) -> None:
     assert run_it(built, client)[:2] == (EXIT_OK, "[]\n")
     code, out, _ = run_it(built, client)
     assert code == EXIT_CHANGES and [e["key"] for e in json.loads(out)] == ["2"]
-    saved = state.read_text()
+    def kept() -> object:
+        data = json.loads(state.read_text())
+        return data["sources"], data["seen"]
+
+    saved = kept()
     code, _, err = run_it(built, client)
-    assert code == EXIT_FAILED and state.read_text() == saved and "state is unchanged" in err
+    assert code == EXIT_FAILED and kept() == saved and "saved state unchanged: items" in err
     assert run_it(built, client)[:2] == (EXIT_OK, "[]\n")
     assert oct(state.stat().st_mode & 0o777) == "0o600"
 
@@ -606,7 +635,7 @@ def test_follow_streams_batches_runs_actions_and_resumes_without_repeats(tmp_pat
         (headers, body), = hook.posts  # the first POST failed (500) and was retried on the next poll
         assert headers["X-Watch-Signature"] == "sha256=" + hmac.new(b"s3cret", body, hashlib.sha256).hexdigest()
         assert headers["X-Watch-Event-Id"] == batch["event_id"] == json.loads(body)["event_id"]
-        assert json.loads(state.read_text())["pending"] == []
+        assert json.loads(state.read_text())["outbox"]["webhook"]["events"] == []
         polls["n"] = 2  # a restart: the saved state stops a repeat
         out2 = io.StringIO()
         assert run(built, client=FakeClient(handler), out=out2, err=io.StringIO(), clock=clock, sleep=sleep) == EXIT_OK
@@ -729,3 +758,302 @@ def test_config_schema_covers_every_watch_key_and_the_radar_example() -> None:
         assert key in watch_keys
     formula = (ROOT / ".homebrew" / "claude-mcp-call.rb").read_text()
     assert '-P -m claude_mcp_call' in formula and "%w[claude-mcp-call cmcp]" in formula
+
+
+# --- Review round 1: authorization, profiles, state identity, durability and failure handling ---------------------
+
+
+def test_resource_tools_need_a_resolved_server_and_are_checked_against_it() -> None:
+    client = FakeClient(lambda c: "[]", servers={"docs": "exact:docs"})
+    unscoped = compile_source("r", {"server": "", "tool": "ListMcpResourcesTool"})
+    with pytest.raises(WatchSpecError, match="needs a server"):
+        Watcher([unscoped], client=client, strict=True, policy=ReadOnlyPolicy()).poll()
+    scoped = compile_source("r", {"server": "", "tool": "ListMcpResourcesTool", "input": {"server": "docs"}})
+    denied = ReadOnlyPolicy(deny=("exact:docs/ListMcpResourcesTool",))
+    with pytest.raises(WatchSpecError, match="not a read"):
+        Watcher([scoped], client=client, strict=True, policy=denied).poll()
+    reader = compile_source("r", {"resource": {"server": "docs", "uri": "file:///a"}})
+    with pytest.raises(WatchSpecError, match="not a read"):
+        Watcher([reader], client=client, policy=ReadOnlyPolicy(deny=("exact:docs/ReadMcpResourceTool",))).poll()
+    assert client.calls == []
+    Watcher([scoped], client=client, strict=True, policy=ReadOnlyPolicy()).poll()
+    assert client.calls[-1][0] == Call("", "ListMcpResourcesTool", {"server": "exact:docs"}, "/profiles/default")
+    assert client.calls[-1][2] is True
+
+
+@pytest.mark.parametrize("spec", [
+    {"server": "chat", "tool": "read_channel", "resource": {"server": "chat", "uri": "file:///a"}},
+    {"server": "other", "resource": {"server": "chat", "uri": "file:///a"}},
+    {"resource": {"server": "chat", "uri": "file:///a"}, "input": {"uri": "x"}},
+    {"server": "chat", "tool": "ReadMcpResourceTool", "input": {"server": "other", "uri": "x"}},
+    {"resource": {"server": "", "uri": "file:///a"}},
+])
+def test_mixed_tool_and_resource_specs_are_refused(spec: dict[str, object]) -> None:
+    with pytest.raises(WatchSpecError):
+        compile_source("r", spec)
+
+
+def test_calls_resolve_in_the_source_profile_and_deny_applies_to_the_exact_server() -> None:
+    client = FakeClient(lambda c: answer(), servers={"default/who": "exact:srv", "work/who": "exact:work-srv"})
+    source = compile_source("s", {"server": "who", "tool": "whoami", "profile": "default"})
+    with pytest.raises(WatchSpecError, match="not a read"):
+        Watcher([source], client=client, policy=ReadOnlyPolicy(deny=("exact:srv/whoami",))).poll()
+    assert client.calls == [] and client.resolved == [("who", "default")]
+    work = compile_source("s", {"server": "who", "tool": "whoami", "profile": "work"})
+    Watcher([work], client=client, policy=ReadOnlyPolicy(deny=("exact:srv/whoami",))).poll()
+    assert client.calls == [(Call("exact:work-srv", "whoami", {}, "/profiles/work"), 3.0, True)]
+
+
+def test_a_source_profile_reaches_setup_poll_and_fanout_unless_a_step_names_its_own() -> None:
+    recipe = items_source(setup=[{"as": "me", "server": "tracker", "tool": "whoami"},
+                                 {"as": "other", "server": "tracker", "tool": "whoami", "profile": "personal"}],
+                          fanout={"server": "tracker", "tool": "read_replies", "trigger": "{{x}}"})
+    source = compile_source("s", {**recipe, "profile": "work"})
+    assert [s.call.profile for s in source.setup] == ["work", "personal"]
+    assert source.poll.profile == "work" and source.fanout is not None and source.fanout.call.profile == "work"
+    from claude_mcp_call.config import parse_config
+
+    config = parse_config({"watches": {"w": {"recipe": "slack-channel", "params": {"channel": "C1"}, "profile": "work"}}})
+    built = build_watch(name="w", config=config)
+    (channel,) = built.sources
+    assert channel.poll.profile == "work" and channel.setup[0].call.profile == "work"
+    assert channel.fanout is not None and channel.fanout.call.profile == "work"
+
+
+def test_state_files_and_saved_deliveries_are_bound_to_their_watch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    one = build_watch(recipe="chrome-page-text", recipe_file=str(RECIPES / "chrome.json"), params={"tab": "1"})
+    two = build_watch(recipe="chrome-page-text", recipe_file=str(RECIPES / "chrome.json"), params={"tab": "2"})
+    assert one.identity != two.identity and one.state_name != two.state_name
+    assert one.state_name.startswith("chrome-page-text-")
+    from claude_mcp_call.config import parse_config
+
+    named = build_watch(name="n", config=parse_config({"watches": {"n": items_source()}}))
+    assert named.state_name == "n"
+    assert build_watch(name="n", config=parse_config({"watches": {"n": items_source(params={"q": {}})}}),
+                       params={"q": "x"}).state_name != "n"
+    # A saved webhook delivery for one URL is never sent to another.
+    hook = Hook()
+    state = tmp_path / "shared.json"
+    pages = iter([answer({"id": 1}), answer({"id": 1}, {"id": 2})])
+    first = build_watch(spec={"name": "items", **items_source()},
+                        options=Options(once=True, state=state, webhook="http://127.0.0.1:9/unreachable"))
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(time, "sleep", lambda s: None)
+            run_it(first, FakeClient(lambda c: next(pages)))
+            run_it(first, FakeClient(lambda c: next(pages)))
+        assert len(json.loads(state.read_text())["outbox"]["webhook"]["events"]) == 1
+        second = build_watch(spec={"name": "items", **items_source()},
+                             options=Options(once=True, state=state, webhook=hook.url))
+        code, _, err = run_it(second, FakeClient(lambda c: answer({"id": 1}, {"id": 2})))
+        assert code == EXIT_OK and hook.posts == [] and "dropping 1 saved webhook delivery" in err
+        other = build_watch(spec={"name": "items", **items_source(input={"q": "other"})},
+                            options=Options(once=True, state=state, webhook=hook.url))
+        code, _, err = run_it(other, FakeClient(lambda c: answer({"id": 1}, {"id": 2})))
+        assert "holds the state of another watch" in err and hook.posts == []
+    finally:
+        hook.close()
+
+
+class Interrupt(io.StringIO):
+    """Output that is interrupted on its first write."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.armed = True
+
+    def write(self, text: str) -> int:
+        if self.armed:
+            self.armed = False
+            raise KeyboardInterrupt
+        return super().write(text)
+
+
+def test_follow_keeps_owed_deliveries_when_interrupted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hook = Hook()
+    state = tmp_path / "f.json"
+    rows: list[dict[str, object]] = [{"id": 1}]
+    clock = Clock()
+    stop_after = {"n": 1}
+
+    def sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+        rows.append({"id": len(rows) + 1})
+        stop_after["n"] -= 1
+        if stop_after["n"] < 0:
+            raise KeyboardInterrupt
+
+    built = build_watch(spec={"name": "items", **items_source()}, options=Options(follow=True, state=state, webhook=hook.url))
+    try:
+        # The output is interrupted right after the new ids were saved: the webhook is still owed and sent later.
+        assert run(built, client=FakeClient(lambda c: answer(*rows)), out=Interrupt(), err=io.StringIO(), clock=clock,
+                   sleep=sleep) == EXIT_OK
+        assert hook.posts == [] and len(json.loads(state.read_text())["outbox"]["webhook"]["events"]) == 1
+        stop_after["n"] = 0
+        out = io.StringIO()
+        assert run(built, client=FakeClient(lambda c: answer(*rows)), out=out, err=io.StringIO(), clock=clock, sleep=sleep) == 0
+        assert [json.loads(body)["events"][0]["key"] for _, body in hook.posts] == ["2"]
+    finally:
+        hook.close()
+
+    # --exec is taken out of the outbox before it runs: an interrupted exec is never repeated.
+    ran: list[str] = []
+
+    def interrupted_exec(*args: object, **kwargs: object) -> object:
+        ran.append(str(kwargs.get("input")))
+        raise KeyboardInterrupt
+
+    exec_state = tmp_path / "e.json"
+    rows[:] = [{"id": 1}]
+    stop_after["n"] = 1
+    built = build_watch(spec={"name": "items", **items_source()}, options=Options(follow=True, state=exec_state, exec="true"))
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "run", interrupted_exec)
+        assert run(built, client=FakeClient(lambda c: answer(*rows)), out=io.StringIO(), err=io.StringIO(), clock=clock,
+                   sleep=sleep) == EXIT_OK
+    assert len(ran) == 1 and json.loads(exec_state.read_text())["outbox"]["exec"]["events"] == []
+    stop_after["n"] = 0
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "run", interrupted_exec)
+        run(built, client=FakeClient(lambda c: answer(*rows[:2])), out=io.StringIO(), err=io.StringIO(), clock=clock, sleep=sleep)
+    assert len(ran) == 1
+
+
+def test_a_model_call_stops_the_whole_watch_at_once() -> None:
+    from claude_mcp_call import ModelWasCalled
+
+    def handler(call: Call) -> str:
+        if call.tool == "list_bad":
+            raise ModelWasCalled("a real model request")
+        return answer({"id": 1})
+
+    good = compile_source("good", items_source())
+    bad = compile_source("bad", items_source(tool="list_bad"))
+    with pytest.raises(ModelWasCalled):
+        Watcher([good, bad], client=FakeClient(handler)).poll()
+    built = build_watch(spec={"name": "x", **items_source(tool="list_bad")})
+    code, _, err = run_it(built, FakeClient(handler))
+    assert code == EXIT_FAILED and "real model call" in err
+
+
+def test_an_unavailable_server_fails_only_its_source_and_is_resolved_again() -> None:
+    client = FakeClient(lambda c: answer({"id": 1}), servers={"tracker": "exact:tracker"})
+    good = compile_source("good", items_source())
+    down = compile_source("down", items_source(server="offline"))
+    logs: list[str] = []
+    w = Watcher([good, down], client=client, since=0, say=logs.append)
+    assert [e.source for e in w.poll()] == ["good"]
+    w.poll([good, down])
+    assert client.resolved.count(("offline", None)) == 2 and "down: resolve failed (2/3)" in logs[-1]
+    with pytest.raises(WatchFailed) as failure:
+        w.poll([good, down])
+    assert failure.value.events == []  # good reported nothing new; its state still committed
+
+
+def test_failures_reset_only_after_the_answer_was_processed() -> None:
+    source = compile_source("items", items_source())
+    w = Watcher([source], client=FakeClient(lambda c: "{not json"), max_failures=2)
+    w.poll()
+    with pytest.raises(WatchFailed, match="2 failed reads in a row: cannot extract"):
+        w.poll([source])
+
+
+def test_an_unreadable_foreach_item_does_not_cost_the_others_their_events() -> None:
+    def handler(call: Call) -> str:
+        if call.tool == "rooms":
+            return json.dumps([{"room": "r1"}, {"room": "r2"}])
+        return "{broken" if call.input["room"] == "r2" else answer({"id": f"{call.input['room']}:1"})
+
+    source = compile_source("s", items_source(
+        setup=[{"as": "rooms", "many": True, "server": "tracker", "tool": "rooms", "extract": {"format": "json"}}],
+        poll={"server": "tracker", "tool": "read", "foreach": "setup.rooms", "key": "{{item.room}}", "input": {"room": "{{item.room}}"}}))
+    w = Watcher([source], client=FakeClient(handler), since=0)
+    assert [e.id for e in w.poll()] == ["r1:1"]
+    streams = json.loads(json.dumps(w.state))["sources"]["s"]["streams"]
+    assert streams["item:r1"]["polled"] and "item:r2" not in streams
+
+
+def test_once_reports_healthy_sources_when_another_fails_its_only_try(tmp_path: Path) -> None:
+    state = tmp_path / "g.json"
+    good = items_source()
+    spec_group = {"sources": {"good": good, "bad": items_source(tool="list_bad")}}
+    from claude_mcp_call.config import parse_config
+
+    config = parse_config({"watches": {"g": {**spec_group, "once": True, "state": str(state), "max_failures": 1, "since": 0}}})
+    built = build_watch(name="g", config=config)
+
+    def handler(call: Call) -> str | ToolFailed:
+        return ToolFailed(call, "boom") if call.tool == "list_bad" else answer({"id": 7})
+
+    code, out, err = run_it(built, FakeClient(handler))
+    assert code == EXIT_OK and [e["source"] for e in json.loads(out)] == ["good"] and "saved state unchanged: bad" in err
+    saved = json.loads(state.read_text())
+    assert saved["seen"]["good"] == {"7": saved["seen"]["good"]["7"]} and "bad" not in saved.get("seen", {})
+
+
+def test_a_reply_posted_while_the_watch_starts_is_read_at_first_sight() -> None:
+    clock = Clock(100.0)
+
+    def handler(call: Call) -> str:
+        if call.tool == "list_items":
+            return answer({"id": "p", "ts": "40", "replies": 1})
+        return json.dumps({"items": [{"rid": "old", "ts": "50"}, {"rid": "during-start", "ts": "100.5"}]})
+
+    source = compile_source("items", fanout_spec())
+    clock.now = 101  # the floor was taken at 100, the first poll runs a moment later
+    w = Watcher([source], client=FakeClient(handler), clock=Clock(100.0))
+    w.clock = clock
+    w.floor["items"] = "100"
+    assert [e.id for e in w.poll()] == ["during-start"]
+
+
+def test_initial_reads_ignore_the_implicit_floor_but_since_still_applies() -> None:
+    client = FakeClient(lambda c: answer({"id": "a", "ts": "10"}, {"id": "b", "ts": "500"}))
+    spec = items_source(cursor="{{ts}}", floor="{{epoch}}", input={"after": "{{cursor or floor}}"})
+    source = compile_source("items", spec, filters=Filters(initial=True))
+    assert [e.id for e in Watcher([source], client=client, clock=Clock(100.0)).poll()] == ["a", "b"]
+    assert client.calls[0][0].input == {}
+    assert [e.id for e in Watcher([source], client=client, clock=Clock(100.0), since=200).poll()] == ["b"]
+
+
+def test_cli_interval_wins_and_a_rate_limit_delays_only_its_source() -> None:
+    built = build_watch(recipe="chrome-page-text", recipe_file=str(RECIPES / "chrome.json"), params={"tab": "1"},
+                        options=Options(interval=1))
+    assert built.interval == 1
+    clock = Clock(0.0)
+
+    def handler(call: Call) -> str | ToolFailed:
+        return ToolFailed(call, "429 too many requests") if call.tool == "list_limited" else answer()
+
+    fast = compile_source("fast", items_source(interval=5))
+    limited = compile_source("limited", items_source(tool="list_limited"))
+    w = Watcher([fast, limited], client=FakeClient(handler), clock=clock, interval=1)
+    w.poll()
+    assert w.next_due() == 1.0 and [s.name for s in w.due(1.0)] == ["fast"]
+
+
+def test_python_watch_uses_the_text_default_id() -> None:
+    client = FakeClient(lambda c: "page text")
+    (batch,) = list(watch("browser", "get_page_text", extract={"format": "text"}, initial=True, once=True, client=client))
+    assert [e["text"] for e in batch] == ["page text"]
+
+
+def test_calendar_recipe_range_follows_days_and_start_changes_are_edits() -> None:
+    sent: list[dict[str, object]] = []
+    start = {"value": "2027-01-15T10:00:00"}
+
+    def handler(call: Call) -> str:
+        sent.append(dict(call.input))
+        return json.dumps({"id": "e1", "subject": "Sync", "start": {"dateTime": start["value"]}, "end": {"dateTime": "x"}})
+
+    for days in ("1", "7"):
+        built = build_watch(recipe="m365-calendar", recipe_file=str(RECIPES / "m365.json"), params={"days": days})
+        Watcher(built.sources, client=FakeClient(handler)).poll()
+    assert sent[0]["beforeDateTime"] != sent[1]["beforeDateTime"]
+    built = build_watch(recipe="m365-calendar", recipe_file=str(RECIPES / "m365.json"))
+    w = Watcher(built.sources, client=FakeClient(handler))
+    w.poll()
+    start["value"] = "2027-01-15T11:00:00"
+    (event,) = w.poll(built.sources)
+    assert (event.change, event["start_time"]) == ("edited", "2027-01-15T11:00:00")

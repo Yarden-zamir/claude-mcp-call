@@ -12,6 +12,7 @@ turn. `coalesce_ttl` lets identical reads share one upstream call.
 """
 
 import atexit
+import dataclasses
 import math
 import os
 import threading
@@ -151,12 +152,14 @@ class Client:
         result = self._conn.request("servers", {"options": self.options.to_json()}, idempotent=True)
         return [decode_entry(item) for item in result] if isinstance(result, list) else []
 
-    def resolve(self, server: str) -> ServerEntry:
-        """The server an alias, slug or name routes to now: its exact name, profile, status and tool schemas."""
+    def resolve(self, server: str, *, profile: str | os.PathLike[str] | None = None) -> ServerEntry:
+        """The server an alias, slug or name routes to now: its exact name, profile, status and tool schemas.
+        `profile` (a name or path) resolves in that profile instead of the client's."""
+        options = self.options if profile is None else dataclasses.replace(self.options, profile=normalize_profile(profile))
         if self._hub is not None:
-            return self._hub.resolve(server, self.options)
+            return self._hub.resolve(server, options)
         assert self._conn is not None
-        return decode_entry(self._conn.request("resolve", {"server": server, "options": self.options.to_json()}, idempotent=True))
+        return decode_entry(self._conn.request("resolve", {"server": server, "options": options.to_json()}, idempotent=True))
 
     def tools(self, server: str) -> list[ToolSpec]:
         """Full input schemas of one server's tools (`""`: the enabled built-ins)."""

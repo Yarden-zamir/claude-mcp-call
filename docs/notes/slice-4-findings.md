@@ -72,3 +72,44 @@ Slack answer shapes the recipes rely on (anonymized copies live in `tests/test_w
 - `chrome-*`: needs `cmcp --chrome` and a tab id; not run.
 - The Homebrew formula and the release workflow were checked by reading and by running `python -P -m
   claude_mcp_call` from a folder with a shadowing file; `brew install` and the tap sync run in Slice 5.
+
+## Review round 1 changes
+
+1. **Resource tools are authorized against their server.** `ListMcpResourcesTool` and `ReadMcpResourceTool` need a
+   server (`"resource": {"server", "uri"}` or a `server` input). It is resolved, checked with the tool, and the call
+   is sent with the exact name. A spec that mixes `resource` with another tool, another server or an input is
+   refused when it is compiled.
+2. **Resolution in the requested profile.** `Client.resolve(key, profile=...)` resolves in that profile. Every
+   watch call resolves its key (in the source's profile), checks the canonical tool against the key and the exact
+   name, caches that decision per (tool, key, exact name, profile folder), and dispatches with `exact=True`.
+3. **A source `profile` reaches setup, poll and fanout** unless a step names its own (also through a named watch
+   that uses a recipe).
+4. **State identity.** Each compiled watch has an identity (spec, parameters, filters, profile, `include_self`).
+   Default state files are `<name>.json` for a named watch without overrides, else `<name>-<hash>.json`. A state
+   file of another identity is not loaded (logged). Saved deliveries are bound to a hash of their webhook URL or
+   exec command and dropped, never forwarded, when it changed.
+5. **Outbox.** New seen ids and the deliveries they owe are saved in one write, before output. `--exec` is removed
+   from the outbox and saved before it runs. Owed deliveries from an interrupted run go out first on restart. No
+   save happens on an aborted poll.
+6. **`ModelWasCalled`** propagates from dispatch and resolution through every stage; `run` exits 1.
+7. **An unresolvable server** fails only its source (counted, logged as `resolve failed`) and is resolved again on
+   the next poll. Policy errors stay usage errors; model calls stay fatal.
+8. **Failure counts** reset only after the source's answers were processed.
+9. **Staging.** Each stream (main poll, foreach item) and each fanout read is processed against a snapshot and
+   rolled back if its answer cannot be read; `_diff` computes all changes before applying them. A source that hits
+   `max_failures` no longer aborts the poll: the others finish, and `WatchFailed.events` carries their committed
+   events, which `run` delivers before exiting 1 (a wait that has events exits 0). `--once` reports healthy sources
+   and keeps failed ones unchanged, also with `--max-failures 1`.
+10. **Fanout at first sight with a floor.** A parent seen in the baseline poll is read at once when a time floor
+    applies; its children are judged by time, so a reply posted while the watch started fires.
+11. **`--initial`** drops the implicit floor (also from `{{cursor or floor}}` inputs); `--since` still applies.
+12. **Intervals.** `--interval` overrides every source's own interval. The run loop sleeps until the earliest due
+    source; a rate limit moves only its own source's deadline.
+13. **Python `watch()`** leaves `id` unset when none is given, so text and JSON defaults apply.
+14. **Calendar recipe.** `beforeDateTime` is `{{days_ahead:params.days}}` (new built-in `days_ahead:N`), and the
+    fingerprint uses the extracted `start_time` / `end_time`.
+15. **Live recipe gate.** `tests/e2e/test_live_recipes.py` (gated by `CLAUDE_MCP_CALL_E2E=1`) runs the recipes
+    read-only with `--initial --once` and checks the extracted events. Run on 2026-12-19: `m365-mail` 25 events,
+    `m365-calendar` 1 event with `days=1` and 25 with `days=14`, `m365-teams` 8 events, all with the promised fields.
+    `jira-issues` is skipped: the Atlassian server is not connected in Claude Code on this machine, so the Jira gate
+    is still open.

@@ -59,11 +59,12 @@
       }
     },
     "m365-calendar": {
-      "description": "new or changed events in the next days",
+      "description": "new or changed events from today through the next days (days=1: today only)",
       "interval": 120,
       "params": {
         "days": {
-          "default": 1
+          "default": 1,
+          "description": "how many days, starting today"
         },
         "server": {
           "default": "microsoft-365",
@@ -75,7 +76,7 @@
         "tool": "outlook_calendar_search",
         "input": {
           "afterDateTime": "{{today}}T00:00:00",
-          "beforeDateTime": "{{days_ago:-2}}T00:00:00",
+          "beforeDateTime": "{{days_ahead:params.days}}T00:00:00",
           "order": "oldest",
           "limit": 25
         }
@@ -85,11 +86,12 @@
         "fields": {
           "text": "subject",
           "author": "organizerName",
-          "start": "start.dateTime"
+          "start_time": "start.dateTime",
+          "end_time": "end.dateTime"
         }
       },
       "id": "{{id}}",
-      "fingerprint": "{{subject}}|{{start.dateTime}}|{{end.dateTime}}|{{location}}",
+      "fingerprint": "{{subject}}|{{start_time}}|{{end_time}}|{{location | json}}",
       "edits": true,
       "emit": {
         "kind": "calendar"

@@ -156,9 +156,12 @@ cmcp watch radar --once --exit-nonzero-on-changes
 | `--once` | the events since the saved state (`[]` when none) | `0`; `5` with changes and `--exit-nonzero-on-changes` |
 
 Any mode exits `1` when a source fails `--max-failures` polls in a row (default 3): a watch that cannot read never
-looks like a quiet one. A rate-limit answer waits instead (60 s, growing to 300 s) and fails only when it never
-clears. Usage errors exit `2`. With `--once`, a failed source keeps its saved state, the other sources still
-update, and the command exits `1` only when every source failed.
+looks like a quiet one. A server that cannot be resolved (not connected, needs a login) fails only its own source,
+and is resolved again on the next poll. The other sources of a group finish their poll first, and their events are
+delivered before the exit; a wait that already has events exits `0`. A rate-limit answer delays only its source
+(60 s, growing to 300 s) and fails only when it never clears. A detected model call stops the watch at once (exit
+`1`). Usage errors exit `2`. With `--once`, a failed source keeps its saved state, the other sources still update
+and report, and the command exits `1` only when every source failed.
 
 Each event is the record's fields plus `event_id`, `change` (`new` or `edited`), `watch`, `source` and `key` (the
 record id). `event_id` is the same for the same record and change on every run, so receivers can drop repeats.
@@ -169,19 +172,30 @@ record id). `event_id` is the same for the same record and change on every run, 
   (`field=value`, `!=`, `>`, `>=`, `<`, `<=`, `~` regex, `in a,b`, `not in`, bare `field`, `!field`).
   `--contains` and `--regex` read the record's `text` field, or the whole record when there is none.
 - `--include-self` drops a recipe's "not my own records" filter. `--edits` also reports changed records.
-  `--initial` also reports what is there at the first poll. `--since 2h|EPOCH|ISO` reports records after that time.
-- State: `--follow` and `--once` keep state in `$XDG_STATE_HOME/claude-mcp-call/watches/<name>.json` (written
-  atomically, `0600`), or in `--state FILE`. A restart never repeats an event.
-- Actions per batch: `--exec CMD` (the batch JSON on stdin; never retried, a retry could repeat a side effect) and
-  `--webhook URL`. With `--webhook-secret SECRET` (or `$CMCP_WEBHOOK_SECRET`; `${VAR}` expands) every POST carries
-  `X-Watch-Signature: sha256=<HMAC-SHA256 of the body>` and `X-Watch-Event-Id`. A failed POST is retried: three
-  times in wait and once modes, and on every later poll in `--follow` (pending batches survive restarts).
-  `--cooldown S` spaces action runs in `--follow`.
-- `--interval S` (default: the recipe's, else 10), `--timeout DUR`, `--coalesce-ttl S` (identical reads within S
-  seconds share one upstream call across every watcher on the daemon; default 3), `--max-text N`.
-- A watch only runs reads. A tool whose name has a write or action word (see read-only mode) is refused before
-  anything runs; permit a read tool with such a name through `read_only.allow`. With `--read-only`, every polled
-  tool must pass the full read-only classifier.
+  `--initial` also reports what is there at the first poll (it drops a recipe's start-time `floor`).
+  `--since 2h|EPOCH|ISO` reports records after that time (it replaces the floor, also with `--initial`).
+- State: `--follow` and `--once` keep state in `$XDG_STATE_HOME/claude-mcp-call/watches/`: `<name>.json` for a
+  named watch, `<name>-<hash>.json` for a recipe or ad-hoc watch (the hash covers the target, parameters, filters
+  and profile, so two watches never share a file), or `--state FILE`. Files are written atomically, `0600`. A state
+  file records that identity; one written by another watch is not used (the watch starts fresh and says so).
+- Actions per batch: `--exec CMD` (the batch JSON on stdin) and `--webhook URL`. With `--webhook-secret SECRET` (or
+  `$CMCP_WEBHOOK_SECRET`; `${VAR}` expands) every POST carries `X-Watch-Signature: sha256=<HMAC-SHA256 of the
+  body>` and `X-Watch-Event-Id`. Deliveries a batch owes are saved in the same write that marks its records seen,
+  before anything is printed, so an interruption never loses one. A failed POST is retried: three times in wait
+  and once modes, and on every later poll in `--follow` (also after a restart). `--exec` is taken off the list
+  (and saved) before it runs, so an interrupted command never runs twice. A saved delivery is bound to its URL or
+  command: after either changes, it is dropped, never sent somewhere else. `--cooldown S` spaces action runs in
+  `--follow`.
+- `--interval S` (overrides every source's own; default: the recipe's, else 10), `--timeout DUR`,
+  `--coalesce-ttl S` (identical reads within S seconds share one upstream call across every watcher on the daemon;
+  default 3), `--max-text N`.
+- A watch only runs reads. Every server key resolves to its exact name in the source's profile first, the policy
+  checks the canonical tool against the key and that exact name (so `read_only.deny` globs on either apply), and
+  the call is dispatched bound to that name and profile folder. A tool whose name has a write or action word (see
+  read-only mode), or that `read_only.deny` names, is refused before anything runs; permit a read tool with such a
+  name through `read_only.allow`. With `--read-only`, every polled tool must pass the full read-only classifier.
+  `ListMcpResourcesTool` and `ReadMcpResourceTool` need a server (`"resource": {"server", "uri"}` or a `server`
+  input) and are checked against it; a spec that mixes a resource with another tool is refused.
 
 ### Recipes
 
@@ -195,7 +209,8 @@ The examples in [`examples/recipes`](examples/recipes) cover Slack (`slack-threa
 Jira (`jira-issues`, `jira-comments`), Grafana (`grafana-alert-groups`, `grafana-incidents`) and Claude in Chrome
 (`chrome-page-text`, `chrome-console`). Measured on the live Slack battery (`tests/e2e`): a thread reply woke the
 waiter 4.8 s after it was sent, a reaction 5.2 s, a reply inside a channel thread 4.0 s, a DM through the direct
-DM read 8.9 s and the same DM through Slack search 13.9 s.
+DM read 8.9 s and the same DM through Slack search 13.9 s. `tests/e2e/test_live_recipes.py` checks the Microsoft
+365 recipes (and Jira, when connected) against live accounts, read-only.
 
 A source has these keys (a recipe is a source with `params`; a named watch may combine several in `sources`):
 
@@ -236,7 +251,13 @@ A source has these keys (a recipe is a source with `params`; a named watch may c
   first time.
 - `fanout`: a second read per record, in one parallel batch, when the record is new or its `trigger` changed
   (`when` filters which records qualify; `{{parent.*}}` is that record; `max` bounds a poll). Its records go
-  through the same differ. `prime: true` reads a parent once as a baseline the first time it is seen.
+  through the same differ. With a `floor`, a parent is read the first time it is seen, and its children are judged
+  by time (a reply posted while the watch started still fires). Without one, `prime: true` reads it then as a
+  baseline; otherwise its trigger is remembered and it is read when that changes.
+- `profile`: the source's Claude Code profile (name or folder); its setup, poll and fanout calls use it unless a
+  step names its own.
+- Each answer is processed on its own: an unreadable answer (or a failed read) leaves that stream unchanged and
+  unseen, to be read again, while the other streams and sources commit their results.
 - `where`, `contains`, `regex` filters, `not_self` (dropped by `--include-self`), `emit` (fields added to events),
   `edits`, `seen_as` (sources with the same value share one seen list, so they never report a record twice).
 
@@ -244,7 +265,7 @@ Templates are a small expression language, never `eval`: names (`fields.status.n
 `setup.me.uid`, `item.x`, `parent.ts`, `record.x`), `'strings'`, numbers, `a + b`, `a or b` (first non-empty),
 parentheses, and filters (`| lower`, `upper`, `strip`, `nodot`, `int`, `float`, `json`, `len`, `first`, `last`,
 `join:SEP`, `split:SEP`, `default:X`, `replace:A:B`, `truncate:N`, `urlencode`). Built-ins: `now`, `epoch`,
-`today`, `days_ago:N`, `epoch_ago:S`, `iso_ago:S`, `cursor`, `floor`. A string that is exactly one `{{...}}`
+`today`, `days_ago:N`, `days_ahead:N`, `epoch_ago:S`, `iso_ago:S`, `cursor`, `floor`. A string that is exactly one `{{...}}`
 keeps its type.
 
 ### Named watches and groups
