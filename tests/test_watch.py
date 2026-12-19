@@ -49,18 +49,32 @@ class FakeProfile:
 
 
 @dataclass
+class FakeSpec:
+    name: str
+
+
+@dataclass
 class FakeEntry:
     name: str
     profile: FakeProfile
+    tools: list[FakeSpec]
+
+
+def _known_tools() -> list[str]:
+    """Every tool name these tests and the example recipes use: what a fake server offers by default."""
+    text = Path(__file__).read_text() + "".join(p.read_text() for p in RECIPES.glob("*.json"))
+    return sorted({m for pair in re.findall(r'"tool": "(\w+)"|tool="(\w+)"', text) for m in pair if m})
 
 
 class FakeClient:
     """`call_each` answered by a handler; records every call. `servers` maps keys to exact names (per profile with
     "profile/key" keys); a key it lacks fails to resolve. Without it, every key resolves to `full:<key>`."""
 
-    def __init__(self, handler: Callable[[Call], str | ToolFailed], servers: Mapping[str, str] | None = None):
+    def __init__(self, handler: Callable[[Call], str | ToolFailed], servers: Mapping[str, str] | None = None,
+                 tools: Sequence[str] | None = None):
         self.handler = handler
         self.servers = servers
+        self.offered = [FakeSpec(t) for t in (tools if tools is not None else _known_tools())]
         self.calls: list[tuple[Call, float | None, bool]] = []
         self.resolved: list[tuple[str, str | None]] = []
         self.closed = False
@@ -77,11 +91,11 @@ class FakeClient:
         self.resolved.append((key, profile))
         path = f"/profiles/{profile or 'default'}"
         if self.servers is None:
-            return FakeEntry(f"full:{key}", FakeProfile(path))
+            return FakeEntry(f"full:{key}", FakeProfile(path), self.offered)
         name = self.servers.get(f"{profile}/{key}" if profile else key)
         if name is None:
             raise RegistryError(f"no server {key!r} in profile {profile or 'default'}")
-        return FakeEntry(name, FakeProfile(path))
+        return FakeEntry(name, FakeProfile(path), self.offered)
 
     def close(self) -> None:
         self.closed = True
@@ -292,7 +306,8 @@ def test_fanout_failure_is_retried_and_prime_reads_at_first_sight() -> None:
     source = compile_source("items", items_source(fanout={"trigger": "{{replies}}", "prime": True, "server": "tracker",
                                                           "tool": "read_replies", "id": "{{rid}}"}))
     w = Watcher([source], client=client, say=logs.append)
-    assert w.poll() == [] and "fanout read for p failed" in logs[-1]
+    assert w.poll() == [] and any("fanout read for p failed" in line for line in logs)
+    assert "items: fanout read failed (1/3): boom" in logs[-1]
     fail["on"] = False
     assert w.poll([source]) == []  # the retried prime read is a baseline
     assert client.tools_called().count("read_replies") == 2
@@ -569,7 +584,7 @@ def test_once_keeps_state_and_exit_nonzero_on_changes(tmp_path: Path) -> None:
 
     saved = kept()
     code, _, err = run_it(built, client)
-    assert code == EXIT_FAILED and kept() == saved and "saved state unchanged: items" in err
+    assert code == EXIT_FAILED and kept() == saved and "every source failed; the saved state is unchanged" in err
     assert run_it(built, client)[:2] == (EXIT_OK, "[]\n")
     assert oct(state.stat().st_mode & 0o777) == "0o600"
 
@@ -1057,3 +1072,253 @@ def test_calendar_recipe_range_follows_days_and_start_changes_are_edits() -> Non
     start["value"] = "2027-01-15T11:00:00"
     (event,) = w.poll(built.sources)
     assert (event.change, event["start_time"]) == ("edited", "2027-01-15T11:00:00")
+
+
+# --- Review round 2 -------------------------------------------------------------------------------------------------
+
+
+def write_config(data: dict[str, object]) -> None:
+    import os
+
+    path = Path(os.environ["XDG_CONFIG_HOME"]) / "claude-mcp-call" / "config.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+def test_python_watch_applies_the_configured_read_only_rules() -> None:
+    write_config({"read_only": {"deny": ["list_items"]}, "watches": {"n": items_source()}})
+    client = FakeClient(lambda c: answer())
+    with pytest.raises(WatchSpecError, match=r"read_only\.deny"):
+        list(watch(name="n", once=True, client=client))
+    with pytest.raises(WatchSpecError, match=r"read_only\.deny"):
+        list(watch("tracker", "list_items", extract={"items": "items"}, once=True, client=client))
+    with pytest.raises(WatchSpecError, match=r"read_only\.deny"):
+        Watcher([compile_source("x", items_source())], client=client).poll()
+    assert client.calls == []
+    assert list(watch("tracker", "list_items", extract={"items": "items"}, once=True, client=client,
+                      policy=ReadOnlyPolicy(enabled=False))) == [[]]
+
+
+def test_tools_are_checked_and_dispatched_under_their_canonical_offered_name() -> None:
+    client = FakeClient(lambda c: answer(), tools=["chat_read"])
+    source = compile_source("x", {"server": "tracker", "tool": "chat.read"})
+    with pytest.raises(WatchSpecError, match="chat_read on full:tracker is not a read"):
+        Watcher([source], client=client, policy=ReadOnlyPolicy(deny=("full:tracker/chat_read",))).poll()
+    Watcher([source], client=client, policy=ReadOnlyPolicy(enabled=False)).poll()
+    assert client.calls[-1][0].tool == "chat_read"
+    logs: list[str] = []
+    missing = compile_source("x", {"server": "tracker", "tool": "list_gone"})
+    Watcher([missing], client=client, say=logs.append).poll()
+    assert "has no tool 'list_gone'" in logs[-1] and len(client.calls) == 1
+
+
+def test_resource_pagination_keeps_the_checked_server_on_every_page() -> None:
+    with pytest.raises(WatchSpecError, match="cannot change the server"):
+        compile_source("r", {"server": "docs", "tool": "ListMcpResourcesTool", "paginate": {"param": "server", "cursor_path": "n"}})
+
+    def handler(call: Call) -> str:
+        page = int(str(call.input.get("cursor", "0")))
+        return json.dumps({"items": [{"id": page}], "next": str(page + 1) if page < 2 else ""})
+
+    client = FakeClient(handler, servers={"docs": "exact:docs"})
+    source = compile_source("r", {"server": "docs", "tool": "ListMcpResourcesTool", "extract": {"items": "items"},
+                                  "paginate": {"param": "cursor", "cursor_path": "next", "max_pages": 5}})
+    Watcher([source], client=client, since=0).poll()
+    assert [(c.input.get("server"), c.profile, exact) for c, _, exact in client.calls] == [("exact:docs", "/profiles/default", True)] * 3
+
+
+def test_identity_covers_the_routing_context_and_the_since_given() -> None:
+    from claude_mcp_call.config import parse_config
+
+    config = parse_config({"watches": {"n": items_source()}})
+    plain = build_watch(name="n", config=config)
+    work = build_watch(name="n", config=config, context={"profile": "work"})
+    home = build_watch(name="n", config=config, context={"profile": "home"})
+    assert plain.state_name == "n" and len({plain.identity, work.identity, home.identity}) == 3
+    assert len({plain.state_name, work.state_name, home.state_name}) == 3 and work.namespace != home.namespace
+    since = build_watch(name="n", config=config, overrides={"since": "2h"})
+    again = build_watch(name="n", config=config, overrides={"since": "2h"})
+    assert since.identity == again.identity != plain.identity and since.state_name != "n"
+    from claude_mcp_call import Client
+    from claude_mcp_call.watch import client_context
+
+    pinned = Client(profile="/tmp/some-profile", autostart=False)
+    try:
+        assert client_context(pinned) == {"profile": str(Path("/tmp/some-profile").resolve())}
+    finally:
+        pinned.close()
+
+
+def test_event_ids_are_namespaced_by_target_and_profile_and_stable() -> None:
+    reaction = "Reactions on message:\n\n:white_check_mark: \u00d7 1 \u2014 Sam Roe (U0SAM)"
+
+    def handler(call: Call) -> str:
+        if call.tool == "slack_read_user_profile":
+            return json.dumps({"result": "User ID: U0ME\n"})
+        return json.dumps({"result": reaction})
+
+    def ids(url: str, namespace: str = "") -> list[str]:
+        built = build_watch(recipe="slack-reactions", recipe_file=str(RECIPES / "slack.json"), params={"url": url})
+        return [e.event_id for e in Watcher(built.sources, client=FakeClient(handler), since=0, namespace=namespace).poll()]
+
+    one = ids("https://acme.slack.com/archives/C1/p1796220616163369")
+    two = ids("https://acme.slack.com/archives/C1/p1796220616163370")
+    assert one != two and one == ids("https://acme.slack.com/archives/C1/p1796220616163369")
+    assert one != ids("https://acme.slack.com/archives/C1/p1796220616163369", namespace="work")
+
+
+def test_concurrent_once_runs_on_one_state_claim_each_event_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state = tmp_path / "c.json"
+    ran: list[str] = []
+    lock = threading.Lock()
+
+    def slow_exec(*args: object, **kwargs: object) -> object:
+        with lock:
+            ran.append(str(kwargs.get("input")))
+        time.sleep(0.3)  # the first run still holds the state while the second starts
+        return subprocess.CompletedProcess(["x"], 0)
+
+    monkeypatch.setattr(subprocess, "run", slow_exec)
+    built = build_watch(spec={"name": "items", **items_source()}, options=Options(once=True, state=state, exec="x", since=0))
+    codes: list[int] = []
+    threads = [threading.Thread(target=lambda: codes.append(run_it(built, FakeClient(lambda c: answer({"id": 1})))[0]))
+               for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert codes == [EXIT_OK, EXIT_OK] and len(ran) == 1
+
+    # The Python frontend takes the same lock: two once reads of one state get the event once between them.
+    py_state = tmp_path / "py.json"
+    got: list[int] = []
+
+    def py_once() -> None:
+        for batch in watch(spec={"name": "items", **items_source()}, once=True, since=0, state=py_state,
+                           client=FakeClient(lambda c: answer({"id": 1}))):
+            got.append(len(batch))
+            time.sleep(0.2)
+
+    threads = [threading.Thread(target=py_once) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(got) == [0, 1]
+
+
+def test_a_held_state_refuses_a_second_follow_or_generator(tmp_path: Path) -> None:
+    from claude_mcp_call.watch import StateLock
+
+    state = tmp_path / "held.json"
+    built = build_watch(spec={"name": "items", **items_source()}, options=Options(follow=True, state=state))
+    with StateLock(state):
+        code, _, err = run_it(built, FakeClient(lambda c: answer()))
+        assert code == EXIT_FAILED and "in use by another watch" in err
+        with pytest.raises(WatchError, match="in use by another watch"):
+            list(watch(spec={"name": "items", **items_source()}, state=state, timeout=1, client=FakeClient(lambda c: answer())))
+
+
+def test_a_failed_once_run_never_replaces_another_watch_state(tmp_path: Path) -> None:
+    state = tmp_path / "shared.json"
+    first = build_watch(spec={"name": "items", **items_source()}, options=Options(once=True, state=state))
+    pages = iter([answer({"id": 1}), answer({"id": 1}, {"id": 2})])
+    run_it(first, FakeClient(lambda c: next(pages)))
+    code, out, _ = run_it(first, FakeClient(lambda c: next(pages)))
+    assert json.loads(out)[0]["key"] == "2"
+    before = state.read_bytes()
+    other = build_watch(spec={"name": "items", **items_source(input={"q": "other"})}, options=Options(once=True, state=state))
+    code, _, err = run_it(other, FakeClient(lambda c: ToolFailed(c, "down")))
+    assert code == EXIT_FAILED and state.read_bytes() == before and "saved state is unchanged" in err
+    code, out, _ = run_it(first, FakeClient(lambda c: answer({"id": 1}, {"id": 2})))
+    assert (code, out) == (EXIT_OK, "[]\n")  # event 2 is not repeated
+
+
+def test_python_once_keeps_deliveries_a_command_line_run_owes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    state = tmp_path / "o.json"
+    spec = {"name": "items", **items_source()}
+    pages = iter([answer({"id": 1}), answer({"id": 1}, {"id": 2})])
+    cli_built = build_watch(spec=spec, options=Options(once=True, state=state, webhook="http://127.0.0.1:9/down"))
+    run_it(cli_built, FakeClient(lambda c: next(pages)))
+    run_it(cli_built, FakeClient(lambda c: next(pages)))
+    owed = json.loads(state.read_text())["outbox"]
+    assert len(owed["webhook"]["events"]) == 1
+    (batch,) = list(watch(spec=spec, once=True, state=state, client=FakeClient(lambda c: answer({"id": 1}, {"id": 2}, {"id": 3}))))
+    assert [e.id for e in batch] == ["3"] and json.loads(state.read_text())["outbox"] == owed
+
+
+def test_fanout_reads_stay_owed_until_they_succeed_and_failures_count() -> None:
+    clock = Clock(100.0)
+    replies = {"mode": "fail"}
+
+    def handler(call: Call) -> str | ToolFailed:
+        if call.tool == "list_items":  # an incremental parent query: a parent is listed once
+            return answer({"id": "p", "ts": "101", "replies": 1}) if not call.input.get("after") else answer()
+        if replies["mode"] == "fail":
+            return ToolFailed(call, "boom")
+        if replies["mode"] == "limit":
+            return ToolFailed(call, "HTTP 429 Too Many Requests")
+        return json.dumps({"items": [{"rid": "r1", "ts": "102"}]})
+
+    spec = fanout_spec()
+    spec["input"] = {"after": "{{cursor}}"}
+    source = compile_source("items", spec)
+    client = FakeClient(handler)
+    logs: list[str] = []
+    w = Watcher([source], client=client, clock=clock, say=logs.append)
+    w.floor["items"] = "100"
+    assert [e.id for e in w.poll()] == ["p"] and "fanout read failed (1/3): boom" in logs[-1]
+    assert w.poll([source]) == [] and "fanout read failed (2/3): boom" in logs[-1]
+    replies["mode"] = "limit"
+    assert w.poll([source]) == [] and w.next_due() >= clock.now + 60
+    replies["mode"] = "ok"
+    (event,) = w.poll([source])
+    assert event.id == "r1" and client.tools_called().count("read_replies") == 4
+    assert w.poll([source]) == [] and client.tools_called().count("read_replies") == 4  # nothing owed any more
+
+    replies["mode"] = "fail"
+    again = compile_source("items", spec)
+    strict = Watcher([again], client=FakeClient(handler), clock=clock, max_failures=2)
+    strict.floor["items"] = "100"
+    strict.poll()
+    with pytest.raises(WatchFailed, match="2 failed reads in a row: boom"):
+        strict.poll([again])
+
+
+def test_an_explicit_mode_replaces_a_named_watch_mode() -> None:
+    from claude_mcp_call.config import parse_config
+
+    config = parse_config({"watches": {"f": {**items_source(), "follow": True}, "o": {**items_source(), "once": True}}})
+    once = build_watch(name="f", config=config, overrides={"once": True})
+    assert once.options.once and not once.options.follow
+    follow = build_watch(name="o", config=config, overrides={"follow": True})
+    assert follow.options.follow and not follow.options.once
+    both = build_watch(name="f", config=config, overrides={"once": True, "follow": True})
+    with pytest.raises(WatchSpecError, match="cannot be used together"):
+        run(both, client=FakeClient(lambda c: answer()), out=io.StringIO(), err=io.StringIO())
+
+
+def test_jira_recipes_use_the_selected_site_for_queries_and_links() -> None:
+    sites = json.dumps([{"id": "c-1", "url": "https://one.example.net"}, {"id": "c-2", "url": "https://two.example.net"}])
+    sent: list[Call] = []
+
+    def handler(call: Call) -> str:
+        sent.append(call)
+        if call.tool == "getAccessibleAtlassianResources":
+            return sites
+        if call.tool == "getJiraIssue":
+            return json.dumps({"fields": {"comment": {"comments": [{"id": "9", "body": "hi", "author": {"displayName": "A"}}]}}})
+        return json.dumps({"data": {"issues": [{"key": "K-1", "fields": {"summary": "s", "status": {"name": "Open"}, "updated": "u"}}]}})
+
+    for recipe in ("jira-issues", "jira-comments"):
+        sent.clear()
+        built = build_watch(recipe=recipe, recipe_file=str(RECIPES / "jira.json"), params={"cloud_id": "c-2"},
+                            filters=Filters(initial=True))
+        events = Watcher(built.sources, client=FakeClient(handler)).poll()
+        assert events and all(str(e["permalink"]).startswith("https://two.example.net/browse/K-1") for e in events), recipe
+        assert {c.input.get("cloudId") for c in sent if c.tool != "getAccessibleAtlassianResources"} == {"c-2"}
+    built = build_watch(recipe="jira-issues", recipe_file=str(RECIPES / "jira.json"), params={"cloud_id": "c-9"})
+    logs: list[str] = []
+    Watcher(built.sources, client=FakeClient(handler), say=logs.append).poll()
+    assert "no accessible Atlassian site has cloud_id c-9" in logs[-1]

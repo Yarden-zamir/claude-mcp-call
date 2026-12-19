@@ -57,6 +57,7 @@ from .watch import (
     WatchError,
     WatchSpecError,
     build_watch,
+    client_context,
     list_recipes,
 )
 from .watch import (
@@ -1081,20 +1082,22 @@ def cmd_watch(ctx: Context, ns: argparse.Namespace) -> int:
     target = list(ns.target)
     filters = Filters(ns.where, ns.contains, ns.regex, True if ns.edits else None, True if ns.initial else None)
     overrides = _watch_overrides(ns)
+    routing = client_context(ctx.client())  # profile, cwd, chrome, ...: part of the watch identity and event ids
     try:
         if ns.recipe or (target and target[0].startswith("@")):
             recipe = target.pop(0) if target and target[0].startswith("@") else None
             params = parse_tool_args(target, None, ctx.stdin)
-            built = build_watch(recipe=recipe, recipe_file=ns.recipe, params=params, overrides=overrides, filters=filters)
+            built = build_watch(recipe=recipe, recipe_file=ns.recipe, params=params, overrides=overrides, filters=filters, context=routing)
         elif ns.resource:
             if len(target) != 2:
                 raise UsageError("--resource takes SERVER URI")
-            built = build_watch(spec=_adhoc_spec(ctx, ns, target[0], target[1], []), overrides=overrides, filters=filters)
+            built = build_watch(spec=_adhoc_spec(ctx, ns, target[0], target[1], []), overrides=overrides, filters=filters, context=routing)
         elif len(target) == 1 or (len(target) > 1 and _is_param(target[1])):
             params = parse_tool_args(target[1:], None, ctx.stdin)
-            built = build_watch(name=target[0], params=params, config=ctx.config(), overrides=overrides, filters=filters)
+            built = build_watch(name=target[0], params=params, config=ctx.config(), overrides=overrides, filters=filters, context=routing)
         elif len(target) >= 2:
-            built = build_watch(spec=_adhoc_spec(ctx, ns, target[0], target[1], target[2:]), overrides=overrides, filters=filters)
+            built = build_watch(spec=_adhoc_spec(ctx, ns, target[0], target[1], target[2:]), overrides=overrides, filters=filters,
+                                context=routing)
         else:
             raise UsageError("nothing to watch: cmcp watch @recipe | NAME | SERVER TOOL (see cmcp watch --help, --list)")
         return run_watch(built, client=ctx.client(), out=ctx.out, err=ctx.err, pretty=ctx.tty,

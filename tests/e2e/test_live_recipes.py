@@ -10,6 +10,8 @@ A recipe whose server is not connected is skipped with the reason; that is a mis
 Environment:
     CLAUDE_MCP_CALL_E2E=1        turn the tests on
     CLAUDE_MCP_CALL_E2E_BIN      command to test (default: this checkout's .venv/bin/cmcp)
+    CLAUDE_MCP_CALL_E2E_JIRA=1   require the Jira gate (a disconnected Atlassian server fails instead of skipping)
+    CLAUDE_MCP_CALL_E2E_JIRA_ISSUE  a known issue key that has comments (KEY-123)
 """
 
 import json
@@ -94,8 +96,35 @@ def test_m365_teams_events(base_env: dict[str, str], connected: set[str], tmp_pa
         assert e["kind"] == "teams" and e["key"] == e["id"] and "text" in e and "author" in e
 
 
-def test_jira_issue_events(base_env: dict[str, str], connected: set[str], tmp_path: Path) -> None:
+JIRA_REQUIRED = REAL_ENV.get("CLAUDE_MCP_CALL_E2E_JIRA") == "1"
+JIRA_ISSUE = REAL_ENV.get("CLAUDE_MCP_CALL_E2E_JIRA_ISSUE", "")  # a known issue that has comments
+
+
+def need_jira(connected: set[str]) -> None:
+    """With CLAUDE_MCP_CALL_E2E_JIRA=1 the Jira gate is required: a disconnected server fails instead of skipping."""
+    if JIRA_REQUIRED:
+        assert "atlassian" in connected, f"the Jira gate needs the Atlassian server connected (connected: {sorted(connected)})"
+        assert JIRA_ISSUE, "set CLAUDE_MCP_CALL_E2E_JIRA_ISSUE to a known issue key that has comments"
+        return
     need(connected, "atlassian")
-    events = initial(base_env, tmp_path, "jira-issues", "jql=updated >= -30d ORDER BY updated DESC")
-    for e in events:
-        assert e["kind"] == "jira" and e["key"] and e["status"] and "/browse/" in str(e["permalink"])
+    if not JIRA_ISSUE:
+        pytest.skip("set CLAUDE_MCP_CALL_E2E_JIRA_ISSUE to a known issue key with comments")
+
+
+def test_jira_issue_events(base_env: dict[str, str], connected: set[str], tmp_path: Path) -> None:
+    need_jira(connected)
+    events = initial(base_env, tmp_path, "jira-issues", f"jql=key = {JIRA_ISSUE}")
+    assert [e["key"] for e in events] == [JIRA_ISSUE]
+    (event,) = events
+    assert event["kind"] == "jira" and event["status"] and event["text"]
+    assert str(event["permalink"]).endswith(f"/browse/{JIRA_ISSUE}") and str(event["permalink"]).startswith("https://")
+
+
+def test_jira_comment_events(base_env: dict[str, str], connected: set[str], tmp_path: Path) -> None:
+    need_jira(connected)
+    events = initial(base_env, tmp_path, "jira-comments", f"jql=key = {JIRA_ISSUE}")
+    comments = [e for e in events if e["kind"] == "jira-comment"]
+    assert comments, f"no comments read for {JIRA_ISSUE}: {events}"
+    for e in comments:
+        assert e["key"] == JIRA_ISSUE and e["text"] and e["author"]
+        assert str(e["permalink"]).endswith(f"/browse/{JIRA_ISSUE}")

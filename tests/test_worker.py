@@ -479,3 +479,24 @@ def test_offer_change_with_stale_tool_lists_fails_closed(fake_claude: tuple[str,
         assert worker.schema("echo__extra", "hi") is None and worker.schema("echo", "extra__hi") is None
         assert worker.call("echo", "echo", {"ok": 1}) == '{"ok": 1}'  # unrelated tools keep working
         assert worker.state is WorkerState.READY
+
+
+def test_a_model_report_followed_by_an_exit_is_model_was_called(fake_claude: tuple[str, ...], profile: Path,
+                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """The recorded violation wins over the exit that follows it: the pool must stop, not retry a WorkerError."""
+    monkeypatch.setenv("FAKE_BAD_FROM", "2")
+    monkeypatch.setenv("FAKE_SERVED", "true")
+    monkeypatch.setenv("FAKE_EXIT_AFTER_INIT", "1")
+    with Worker(claude=fake_claude, config_dir=profile, timeout=10) as worker:
+        with pytest.raises(ModelWasCalled, match="served_by_anthropic=True"):
+            worker.call("echo", "echo", {"x": 1})
+        assert worker.state is WorkerState.BROKEN
+
+
+def test_a_model_report_during_clear_then_exit_is_model_was_called(fake_claude: tuple[str, ...], profile: Path,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_CLEAR_BAD_EXIT", "1")  # the boot's own /clear reports a real model, then the process exits
+    worker = Worker(claude=fake_claude, config_dir=profile, timeout=10)
+    with pytest.raises(ModelWasCalled, match="served_by_anthropic=True"):
+        worker.start()
+    assert worker.state is WorkerState.CLOSED

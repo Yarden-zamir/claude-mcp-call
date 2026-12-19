@@ -12,9 +12,10 @@ like Claude Code; `outside` writes to the system temp folder instead.
 Knobs (environment): FAKE_PENDING_TURNS, FAKE_STATUS_AHEAD (status says `slow` connected one turn before its
 tools appear), FAKE_EXIT_AFTER_TURNS, and from turn FAKE_BAD_FROM (default 1): FAKE_SERVED (`true` or
 `missing`), FAKE_COST (a number or `missing`), FAKE_SKIP_MODEL (finish turns without a model request),
-FAKE_SKIP_INIT (no system:init), FAKE_STALE (send only older history). FAKE_CLEAR_FAIL_FROM=N makes the Nth
-/clear end with subtype error_during_execution. FAKE_ECHO_FAILED_TURNS="2,3" reports `echo` failed on those
-turns. FAKE_HELPER_PIDFILE starts a helper that inherits stdout/stderr and writes its pid there.
+FAKE_SKIP_INIT (no system:init), FAKE_STALE (send only older history), FAKE_EXIT_AFTER_INIT (exit right after
+system:init, before any result). FAKE_CLEAR_BAD_EXIT=1 makes /clear report served_by_anthropic=true and exit.
+FAKE_CLEAR_FAIL_FROM=N makes the Nth /clear end with subtype error_during_execution. FAKE_ECHO_FAILED_TURNS="2,3"
+reports `echo` failed on those turns. FAKE_HELPER_PIDFILE starts a helper that inherits stdout/stderr and writes its pid there.
 `--mcp-config` files must exist (inline JSON is fine); their servers connect with one tool `hi`.
 Like Claude Code, servers named in the `--settings` file's `deniedMcpServers` are left out. A profile folder's
 `fake.json` (`{"extra": ["name"]}`) adds connected servers with one tool `hi` to that profile only; its `cost`
@@ -48,6 +49,8 @@ COST = os.environ.get("FAKE_COST", "")
 SKIP_MODEL = os.environ.get("FAKE_SKIP_MODEL") == "1"
 SKIP_INIT = os.environ.get("FAKE_SKIP_INIT") == "1"
 STALE = os.environ.get("FAKE_STALE") == "1"
+EXIT_AFTER_INIT = os.environ.get("FAKE_EXIT_AFTER_INIT") == "1"  # from FAKE_BAD_FROM: exit right after system:init
+CLEAR_BAD_EXIT = os.environ.get("FAKE_CLEAR_BAD_EXIT") == "1"  # /clear: init says served_by_anthropic=true, then exit
 CLEAR_FAIL_FROM = int(os.environ.get("FAKE_CLEAR_FAIL_FROM", "0"))
 ECHO_FAILED_TURNS = {int(t) for t in os.environ.get("FAKE_ECHO_FAILED_TURNS", "").split(",") if t}
 COLLIDE_FROM = int(os.environ.get("FAKE_COLLIDE_FROM", "0"))  # echo gains extra__hi; echo__extra drops hi
@@ -204,14 +207,14 @@ class Fake:
         return [{"name": n, "description": f"tool {n}" + (f" of {owner}" if owner and n == "mcp__echo__extra__hi" else ""),
                  "input_schema": SCHEMA} for n in names]
 
-    def init(self) -> None:
+    def init(self, served_true: bool = False) -> None:
         if self.bad() and SKIP_INIT:
             return
         event = {"type": "system", "subtype": "init", "session_id": self.session,
                  "tools": [t["name"] for t in self.tool_defs()],
                  "mcp_servers": [{k: s[k] for k in ("name", "status", "source")} for s in self.statuses()],
                  "served_by_anthropic": False, "claude_code_version": "0.0-fake", "slash_commands": ["clear"]}
-        if self.bad() and SERVED == "true":
+        if (self.bad() and SERVED == "true") or served_true:
             event["served_by_anthropic"] = True
         elif self.bad() and SERVED == "missing":
             del event["served_by_anthropic"]
@@ -287,6 +290,8 @@ class Fake:
     def query(self, text: str) -> None:
         self.turn += 1
         self.init()
+        if EXIT_AFTER_INIT and self.bad():
+            sys.exit(3)
         self.history.append({"role": "user", "content": [{"type": "text", "text": text}]})
         if SKIP_MODEL and self.bad():
             self.result()
@@ -335,7 +340,9 @@ class Fake:
             self.session = str(uuid.uuid4())
             self.conversation = str(uuid.uuid4())
             emit({"type": "conversation_reset", "trigger": "clear", "session_id": self.session})
-            self.init()
+            self.init(served_true=CLEAR_BAD_EXIT)
+            if CLEAR_BAD_EXIT:
+                sys.exit(3)
             self.clears += 1
             if CLEAR_FAIL_FROM and self.clears >= CLEAR_FAIL_FROM:
                 self.result(num_turns=0, local_command="clear", subtype="error_during_execution")

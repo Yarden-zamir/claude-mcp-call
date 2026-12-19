@@ -1300,9 +1300,17 @@ class Worker:
         return "".join(self._stderr)[-800:].strip()
 
     def _wait(self, predicate: Callable[[], bool], what: str, timeout: float) -> None:
+        """Wait for `predicate`. Recorded evidence of a model call wins over everything else: it is checked on every
+        wakeup and before an exit or timeout error, so a process that reported a real model and then died or hung is
+        ModelWasCalled (never retried), not a WorkerError."""
         deadline = time.monotonic() + timeout
         with self._cv:
-            while not predicate():
+            while True:
+                if self._violation is not None:
+                    self.state = WorkerState.BROKEN
+                    raise ModelWasCalled(self._violation)
+                if predicate():
+                    return
                 proc = self._proc
                 if proc is None or proc.poll() is not None:
                     self.state = WorkerState.BROKEN

@@ -164,7 +164,9 @@ delivered before the exit; a wait that already has events exits `0`. A rate-limi
 and report, and the command exits `1` only when every source failed.
 
 Each event is the record's fields plus `event_id`, `change` (`new` or `edited`), `watch`, `source` and `key` (the
-record id). `event_id` is the same for the same record and change on every run, so receivers can drop repeats.
+record id). `event_id` is the same for the same record and change on every run, so receivers can drop repeats. It
+is namespaced by what the source reads (its call and parameters) and the profile, so the same reaction on two
+messages, or the same record in two profiles, never shares an id.
 
 ### Options
 
@@ -175,9 +177,13 @@ record id). `event_id` is the same for the same record and change on every run, 
   `--initial` also reports what is there at the first poll (it drops a recipe's start-time `floor`).
   `--since 2h|EPOCH|ISO` reports records after that time (it replaces the floor, also with `--initial`).
 - State: `--follow` and `--once` keep state in `$XDG_STATE_HOME/claude-mcp-call/watches/`: `<name>.json` for a
-  named watch, `<name>-<hash>.json` for a recipe or ad-hoc watch (the hash covers the target, parameters, filters
-  and profile, so two watches never share a file), or `--state FILE`. Files are written atomically, `0600`. A state
-  file records that identity; one written by another watch is not used (the watch starts fresh and says so).
+  named watch, `<name>-<hash>.json` for a recipe or ad-hoc watch, for a named watch with parameters, `--since`, or a
+  non-default profile, project, `--chrome`, built-ins or denied servers (the hash covers all of them, so two
+  watches never share a file), or `--state FILE`. Files are written atomically, `0600`. A state file records that
+  identity; one written by another watch is not used (the watch starts fresh and says so) and is replaced only after
+  a poll that read something. A run locks `<state>.lock` from reading the state through delivery: a second
+  `--once` waits for the first (up to 2 min), a second `--follow` or wait (or Python `watch()` on the same file) is
+  refused, so an event is never claimed twice.
 - Actions per batch: `--exec CMD` (the batch JSON on stdin) and `--webhook URL`. With `--webhook-secret SECRET` (or
   `$CMCP_WEBHOOK_SECRET`; `${VAR}` expands) every POST carries `X-Watch-Signature: sha256=<HMAC-SHA256 of the
   body>` and `X-Watch-Event-Id`. Deliveries a batch owes are saved in the same write that marks its records seen,
@@ -189,13 +195,18 @@ record id). `event_id` is the same for the same record and change on every run, 
 - `--interval S` (overrides every source's own; default: the recipe's, else 10), `--timeout DUR`,
   `--coalesce-ttl S` (identical reads within S seconds share one upstream call across every watcher on the daemon;
   default 3), `--max-text N`.
-- A watch only runs reads. Every server key resolves to its exact name in the source's profile first, the policy
-  checks the canonical tool against the key and that exact name (so `read_only.deny` globs on either apply), and
-  the call is dispatched bound to that name and profile folder. A tool whose name has a write or action word (see
+- A watch only runs reads. Every server key resolves to its exact name in the source's profile first, the tool to
+  the canonical name that server offers (the spelling given, or Claude Code's sanitized form), the policy checks that
+  name against the key and the exact server name (so `read_only.deny` globs on either apply), and the call is
+  dispatched with exactly that tool, server and profile folder. Python `watch()` and `Watcher` apply the configured
+  `read_only` rules too. A tool whose name has a write or action word (see
   read-only mode), or that `read_only.deny` names, is refused before anything runs; permit a read tool with such a
   name through `read_only.allow`. With `--read-only`, every polled tool must pass the full read-only classifier.
   `ListMcpResourcesTool` and `ReadMcpResourceTool` need a server (`"resource": {"server", "uri"}` or a `server`
-  input) and are checked against it; a spec that mixes a resource with another tool is refused.
+  input) and are checked against it; a spec that mixes a resource with another tool is refused, and so is a
+  `paginate` that would change a resource tool's `server`.
+- `--follow` or `--once` given on the command line replaces the other mode a named watch sets; both given is an
+  error.
 
 ### Recipes
 
@@ -235,7 +246,9 @@ A source has these keys (a recipe is a source with `params`; a named watch may c
 - `params`: `default`, `required`, `description`; a `regex` adds its named groups as parameters (an explicit
   parameter wins); a `where` filter applies only when the parameter is given. Pass them as `key=value`.
 - `setup`: calls before the poll, run in order (a step may use earlier ones), each result available as
-  `{{setup.<as>}}` (the first record, or every record with `"many": true`). `refresh_every` re-runs a step.
+  `{{setup.<as>}}` (the first record, or every record with `"many": true`). `refresh_every` re-runs a step. An
+  `extract.where` picks the record (`cloud_id = {{params.cloud_id or cloud_id}}`); `on_empty` is the failure
+  reported when a required step finds nothing.
 - `poll`: one call (`server` + `tool` + `input`, or `"resource": {"server", "uri"}`). `foreach` names setup lists
   to call once per item, in parallel (`{{item.*}}`, each with its own `{{cursor}}`); `key` and `max` bound it.
   `paginate` (`param`, `cursor_path` or `cursor_regex`, `max_pages`) follows next-page cursors. `parser_cmd` pipes
@@ -253,7 +266,9 @@ A source has these keys (a recipe is a source with `params`; a named watch may c
   (`when` filters which records qualify; `{{parent.*}}` is that record; `max` bounds a poll). Its records go
   through the same differ. With a `floor`, a parent is read the first time it is seen, and its children are judged
   by time (a reply posted while the watch started still fires). Without one, `prime: true` reads it then as a
-  baseline; otherwise its trigger is remembered and it is read when that changes.
+  baseline; otherwise its trigger is remembered and it is read when that changes. A planned read is saved with its
+  parent until it succeeds, so it is retried even when an incremental parent query never lists that parent again;
+  its failures count toward `--max-failures`, and a rate limit backs the source off.
 - `profile`: the source's Claude Code profile (name or folder); its setup, poll and fanout calls use it unless a
   step names its own.
 - Each answer is processed on its own: an unreadable answer (or a failed read) leaves that stream unchanged and

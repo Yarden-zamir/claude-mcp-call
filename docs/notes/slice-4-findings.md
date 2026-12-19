@@ -113,3 +113,39 @@ Slack answer shapes the recipes rely on (anonymized copies live in `tests/test_w
     `m365-calendar` 1 event with `days=1` and 25 with `days=14`, `m365-teams` 8 events, all with the promised fields.
     `jira-issues` is skipped: the Atlassian server is not connected in Claude Code on this machine, so the Jira gate
     is still open.
+
+## Review round 2 changes
+
+1. **Model evidence wins in the engine.** `Worker._wait` checks a recorded violation on every wakeup and before an
+   exit or timeout error, so a process that reported `served_by_anthropic=true` and then exited (also during
+   `/clear`) raises `ModelWasCalled`, never a retryable `WorkerError`. `fake_claude` gained `FAKE_EXIT_AFTER_INIT`
+   and `FAKE_CLEAR_BAD_EXIT`.
+2. **Python uses the configured policy.** `Watcher` and `watch()` load `read_only` from the config unless a policy
+   is passed (`watch(policy=..., strict=..., config=...)`).
+3. **Canonical tool names.** A recipe tool resolves to the name its server offers (as given, or sanitized); that
+   name is classified and dispatched. A missing tool fails the source for the poll and is looked up again.
+4. **Pagination cannot move a resource read**: `paginate.param` `server` is refused for the resource tools; every
+   page keeps the bound server and profile.
+5. **Identity includes routing.** `build_watch(context=...)` (the CLI passes the client's profile, cwd, chrome,
+   built-ins, deny and MCP configs; `watch()` reads them from its client) and the `--since` as written are part of
+   the identity; such watches get `NAME-<hash>.json`.
+6. **Event ids** are namespaced by source name, a hash of what it reads (call keys and parameters) and the routing
+   context; they stay the same across retries and restarts.
+7. **State lock.** `StateLock` holds `<state>.lock` (flock) from reading the state through delivery, in `run` and
+   in `watch()`. `--once` waits up to 2 minutes; follow and wait refuse a held state.
+8. **No commit on a failed poll.** `--once` with every source failed exits 1 without writing; follow and wait save
+   only after a poll that read something, so another watch's file is never replaced by a failed run.
+9. **Python keeps the outbox.** `watch()` writes back the outbox a command-line run owes; a mismatched state that
+   still owes deliveries is refused.
+10. **Owed fanout reads.** A planned fanout read is saved with its parent (`pending`: trigger, record, baseline,
+    item) until it succeeds and is replayed without rediscovering the parent. Fanout failures count toward
+    `max_failures` and rate limits back the source off; counters reset only when every read of the source worked.
+11. **Explicit modes.** A command-line `--once` clears a named watch's `follow` (and the reverse); both explicit
+    is still refused.
+12. **Jira site selection.** The `site` setup filters `getAccessibleAtlassianResources` by `cloud_id` (else the
+    first), the query and links both use it, and an unmatched `cloud_id` fails with `on_empty`'s message.
+13. **Jira live gate (still open).** `tests/e2e/test_live_recipes.py` now requires, with
+    `CLAUDE_MCP_CALL_E2E_JIRA=1`, a connected Atlassian server and `CLAUDE_MCP_CALL_E2E_JIRA_ISSUE` (a known issue
+    with comments), and checks one `jira-issues` event and at least one `jira-comments` event for it. Here the
+    Atlassian plugin is installed but disabled in both profiles, and the server at `https://mcp.atlassian.com/v2/mcp`
+    answers `needs-auth`, so the gate fails as designed until someone logs in interactively.

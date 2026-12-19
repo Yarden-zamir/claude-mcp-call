@@ -26,6 +26,7 @@ Modes (see `run`): wait (block until the first batch, exit 0), follow (NDJSON ba
 import contextlib
 import copy
 import dataclasses
+import fcntl
 import hashlib
 import hmac
 import ipaddress
@@ -48,7 +49,7 @@ from pathlib import Path
 from typing import IO, Protocol
 
 from .config import Config, ConfigError, expand, load_config
-from .engine import RESOURCE_TOOLS, Answer, Call, ModelWasCalled, ToolFailed
+from .engine import RESOURCE_TOOLS, Answer, Call, ModelWasCalled, ToolFailed, sanitize_name
 from .extract import (
     ExtractError,
     Scope,
@@ -76,6 +77,7 @@ __all__ = [
     "Event",
     "Filters",
     "Options",
+    "StateLock",
     "WatchError",
     "WatchFailed",
     "WatchSpecError",
@@ -109,6 +111,9 @@ SOURCE_KEYS = frozenset({
     "parser_cmd", "server", "tool", "input", "resource", "profile", "coalesce_ttl", "paginate", "foreach", "recipe",
 })
 LIST_KEYS = frozenset({"where", "contains", "regex", "not_self"})
+# The keys that decide what a source reads and which records it names; event ids are namespaced by them.
+TARGET_KEYS = frozenset({"poll", "server", "tool", "input", "resource", "profile", "foreach", "setup", "fanout", "extract",
+                         "id", "paginate", "parser_cmd"})
 WATCH_OPTION_KEYS = frozenset({
     "follow", "once", "include_self", "exec", "webhook", "webhook_secret", "cooldown", "timeout", "max_failures",
     "state", "since", "max_text", "exit_nonzero_on_changes", "sources",
@@ -128,14 +133,22 @@ class _Folder(Protocol):
     def path(self) -> object: ...
 
 
+class _Named(Protocol):
+    @property
+    def name(self) -> str: ...
+
+
 class _Resolved(Protocol):
-    """What the watch reads from a resolved server (`ServerEntry`): its exact name and its profile folder."""
+    """What the watch reads from a resolved server (`ServerEntry`): its exact name, profile folder and tools."""
 
     @property
     def name(self) -> str: ...
 
     @property
     def profile(self) -> _Folder: ...
+
+    @property
+    def tools(self) -> Sequence[_Named]: ...
 
 
 class CallClient(Protocol):
@@ -305,6 +318,10 @@ class CallSpec:
             raise WatchSpecError(f"{where}.input must be an object")
         if tool in RESOURCE_TOOLS and server and isinstance(input.get("server"), str) and input["server"] != server:
             raise WatchSpecError(f"{where}: {tool} names server {server!r} and input server {input['server']!r}")
+        raw_paginate = raw.get("paginate")
+        if tool in RESOURCE_TOOLS and isinstance(raw_paginate, dict) and raw_paginate.get("param") == "server":
+            raise WatchSpecError(f"{where}.paginate cannot change the server of {tool}: every page must read the "
+                                 "server that was checked")
         ttl = raw.get("coalesce_ttl")
         paginate = raw.get("paginate")
         if paginate is not None and (not isinstance(paginate, dict) or not paginate.get("param")
@@ -358,6 +375,7 @@ class SetupSpec:
     many: bool
     required: bool
     refresh_every: float | None
+    on_empty: str | None = None  # a template: the failure reported when a required step finds nothing
 
 
 @dataclass(slots=True)
@@ -415,6 +433,7 @@ class Source:
     interval: float | None
     parser: Callable[[str], object] | None = None
     identity: str = ""  # what the source reads and reports: spec, parameters, filters and profile
+    target: str = ""  # what the source reads (spec call keys and parameters): event ids are namespaced by it
 
 
 def _bind_params(declared: object, given: Mapping[str, object], where: str) -> tuple[dict[str, object], list[Where]]:
@@ -491,7 +510,8 @@ def compile_source(name: str, spec: Mapping[str, object], params: Mapping[str, o
         setups.append(SetupSpec(str(step["as"]), CallSpec.parse(step, f"source {name!r} setup {step['as']}", profile),
                                 _mapping(step.get("extract"), "setup.extract"), bool(step.get("many", False)),
                                 bool(step.get("required", True)),
-                                float(refresh) if isinstance(refresh, (int, float)) and refresh > 0 else None))
+                                float(refresh) if isinstance(refresh, (int, float)) and refresh > 0 else None,
+                                _opt_str(step.get("on_empty"))))
     fan = spec.get("fanout")
     fanout: FanoutSpec | None = None
     if fan is not None:
@@ -509,6 +529,8 @@ def compile_source(name: str, spec: Mapping[str, object], params: Mapping[str, o
     extract_spec = _mapping(spec.get("extract"), f"source {name!r}: extract")
     interval = spec.get("interval")
     text_format = extract_spec.get("format") == "text"
+    target = hashlib.sha256(json.dumps({"name": name, "spec": {k: v for k, v in spec.items() if k in TARGET_KEYS},
+                                        "params": bound}, sort_keys=True, default=str).encode()).hexdigest()[:16]
     identity = hashlib.sha256(json.dumps({"name": name, "spec": spec, "params": bound, "filters": [
         list(flt.where), list(flt.contains), list(flt.regex), flt.edits, flt.initial]}, sort_keys=True, default=str).encode())
     return Source(
@@ -524,7 +546,7 @@ def compile_source(name: str, spec: Mapping[str, object], params: Mapping[str, o
         initial=bool(spec.get("initial", False)) if flt.initial is None else flt.initial,
         fanout=fanout, emit=_mapping(spec.get("emit"), "emit"), seen_as=str(spec.get("seen_as") or name),
         interval=float(interval) if isinstance(interval, (int, float)) else None, parser=flt.parser,
-        identity=identity.hexdigest(),
+        identity=identity.hexdigest(), target=target,
     )
 
 
@@ -640,7 +662,8 @@ class Watcher:
     def __init__(self, sources: Sequence[Source], *, name: str = "watch", client: CallClient | None = None,
                  max_failures: int = 3, since: float | None = None, max_text: int = 4000, include_self: bool = False,
                  policy: ReadOnlyPolicy | None = None, strict: bool = False, say: Callable[[str], None] | None = None,
-                 clock: Callable[[], float] = time.time, coalesce_ttl: float | None = None, interval: float | None = None):
+                 clock: Callable[[], float] = time.time, coalesce_ttl: float | None = None, interval: float | None = None,
+                 namespace: str = ""):
         if not sources:
             raise WatchSpecError("nothing to watch")
         names = [s.name for s in sources]
@@ -657,16 +680,22 @@ class Watcher:
         self.since = since
         self.max_text = max_text
         self.include_self = include_self
-        self.policy = policy or ReadOnlyPolicy.from_config(None)
+        if policy is None:  # the same configured rules as the command line: read_only.allow and read_only.deny
+            try:
+                policy = ReadOnlyPolicy.from_config(load_config())
+            except ConfigError as exc:
+                raise WatchSpecError(str(exc)) from None
+        self.policy = policy
         self.strict = strict
         self.say = say or (lambda _: None)
         self.clock = clock
         self.coalesce_ttl = coalesce_ttl
         self.interval = interval
+        self.namespace = namespace
         self.backoff = 0.0
         self.state: dict[str, object] = {"version": 1, "watch": name, "sources": {}}
         self._runtime = {s.name: _Runtime() for s in self.sources}
-        self._resolved: dict[tuple[str, str | None], tuple[str, str | None]] = {}
+        self._resolved: dict[tuple[str, str | None], tuple[str, str | None, tuple[str, ...]]] = {}
         self._authorized: set[tuple[str, str, str, str | None]] = set()
         self._fatal: list[str] = []
         self.floor: dict[str, str] = {}
@@ -749,9 +778,9 @@ class Watcher:
     def _interval(self, source: Source) -> float:
         return self.interval or source.interval or DEFAULT_INTERVAL
 
-    def _resolve(self, key: str, profile: str | None) -> tuple[str, str | None]:
-        """(exact server name, profile folder) of a key, resolved in `profile` (None: the client's routing). Cached
-        only on success, so an unavailable server is tried again on the next poll."""
+    def _resolve(self, key: str, profile: str | None) -> tuple[str, str | None, tuple[str, ...]]:
+        """(exact server name, profile folder, offered tool names) of a key, resolved in `profile` (None: the
+        client's routing). Cached only on success, so an unavailable server is tried again on the next poll."""
         cache_key = (key, profile)
         if cache_key not in self._resolved:
             try:
@@ -760,8 +789,18 @@ class Watcher:
                 raise
             except Exception as exc:
                 raise _ResolveFailed(f"server {key!r}: {exc}") from exc
-            self._resolved[cache_key] = (str(entry.name), str(entry.profile.path))
+            self._resolved[cache_key] = (str(entry.name), str(entry.profile.path), tuple(str(t.name) for t in entry.tools))
         return self._resolved[cache_key]
+
+    def _canonical(self, key: str, profile: str | None, tool: str, offered: Sequence[str]) -> str:
+        """The tool's canonical name as its server offers it (the spelling given, or Claude Code's sanitized form),
+        so the policy checks, and the call dispatches, exactly the tool that runs. A missing tool fails the source
+        for this poll and is looked up again on the next."""
+        for candidate in (tool, sanitize_name(tool)):
+            if candidate in offered:
+                return candidate
+        self._resolved.pop((key, profile), None)
+        raise _ResolveFailed(f"server {key!r} has no tool {tool!r} (tools: {', '.join(offered[:25]) or 'none'})")
 
     def _authorize(self, source: Source, tool: str, key: str, name: str, profile: str | None) -> None:
         """The policy check on the canonical tool and every name its server goes by, cached per resolved identity."""
@@ -785,15 +824,16 @@ class Watcher:
             if not target:
                 raise WatchSpecError(f"source {source.name!r}: {spec.tool} needs a server (\"resource\": {{\"server\", "
                                      "\"uri\"}}, or input server=...), so the policy can check that server")
-            name, profile = self._resolve(target, spec.profile)
+            name, profile, _ = self._resolve(target, spec.profile)
             self._authorize(source, spec.tool, target, name, profile)
             return Call("", spec.tool, {**input, "server": name}, profile)
         if not spec.server:
             self._authorize(source, spec.tool, "", "", spec.profile)
             return Call("", spec.tool, input, spec.profile)
-        name, profile = self._resolve(spec.server, spec.profile)
-        self._authorize(source, spec.tool, spec.server, name, profile)
-        return Call(name, spec.tool, input, profile)
+        name, profile, offered = self._resolve(spec.server, spec.profile)
+        tool = self._canonical(spec.server, spec.profile, spec.tool, offered)
+        self._authorize(source, tool, spec.server, name, profile)
+        return Call(name, tool, input, profile)
 
     def _plan(self, source: Source, spec: CallSpec, scope: Scope, *, stream: str = "main", setup: SetupSpec | None = None,
               parent: str = "", trigger: str = "", baseline: bool = False) -> _Plan:
@@ -900,6 +940,7 @@ class Watcher:
             by_source.setdefault(plan.source.name, []).append((plan, result))
         events: list[Event] = []
         fan_plans: list[_Plan] = []
+        read: list[Source] = []
         for source in planned:
             items = by_source.get(source.name, [])
             good = [(p, r) for p, r in items if not isinstance(r, ToolFailed)]
@@ -913,13 +954,20 @@ class Watcher:
             if good and len(bad) == len(good):
                 self._failed(source, f"cannot extract records: {bad[0]}")
                 continue
-            runtime = self._runtime[source.name]
-            runtime.failures = runtime.rate_limits = 0  # only after the source's results were processed
-            runtime.polls += 1
+            self._runtime[source.name].polls += 1
+            read.append(source)
             events += new
             fan_plans += fans
+        fan_failures: dict[str, str] = {}
         if fan_plans:
-            events += self._run_fanout(fan_plans)
+            fan_events, fan_failures = self._run_fanout(fan_plans)
+            events += fan_events
+        for source in read:
+            if source.name in fan_failures:  # counted, and backed off on a rate limit, like any other read
+                self._failed(source, fan_failures[source.name], what="fanout read")
+            else:
+                runtime = self._runtime[source.name]
+                runtime.failures = runtime.rate_limits = 0  # only after every read of the source was processed
         if self._fatal:
             raise WatchFailed(self._fatal[0], events)
         return events
@@ -974,8 +1022,9 @@ class Watcher:
                     continue
                 if not records and step.required and not step.many:
                     healthy.remove(source)
-                    self._failed(source, f"setup {step.name} found nothing in: {_short(''.join(result))}",
-                                 what=f"setup {step.name}")
+                    reason = (render_text(step.on_empty, self._scope(source)) if step.on_empty
+                              else f"setup {step.name} found nothing in: {_short(''.join(result))}")
+                    self._failed(source, reason, what=f"setup {step.name}")
                     continue
                 runtime.setup[step.name] = records if step.many else (records[0] if records else {})
                 runtime.setup_at[step.name] = now
@@ -1060,13 +1109,35 @@ class Watcher:
             events += new
             fans += stream_fans
         if source.fanout is not None:
-            fans = fans[: source.fanout.max]
             parents = self._src_state(source).setdefault("parents", {})
             assert isinstance(parents, dict)
+            planned = {f.parent for f in fans}
+            for pid, info in list(parents.items()):  # owed reads of parents this poll did not list again
+                if pid in planned or not isinstance(info, dict) or not isinstance(info.get("pending"), dict):
+                    continue
+                try:
+                    fans.append(self._pending_plan(source, pid, info))
+                except _ResolveFailed as exc:
+                    self.say(f"{source.name}: fanout for {pid} not planned (retried next poll): {exc}")
+            fans = fans[: source.fanout.max]
             if complete and not bad:
-                for pid in [p for p in parents if p not in present]:
+                for pid in [p for p, i in parents.items() if p not in present and not (isinstance(i, dict) and i.get("pending"))]:
                     del parents[pid]
         return events, fans, bad
+
+    def _pending_plan(self, source: Source, pid: str, info: dict[str, object]) -> _Plan:
+        """The saved, still owed fanout read of a parent: planned from its saved record, without rediscovering it."""
+        fan = source.fanout
+        assert fan is not None
+        pending = info["pending"]
+        assert isinstance(pending, dict)
+        record = pending.get("record") if isinstance(pending.get("record"), dict) else {}
+        assert isinstance(record, dict)
+        item = pending.get("item")
+        base = self._scope(source, item=item) if item is not None else self._scope(source)
+        cscope = Scope(record, {**base.roots, "parent": record}, str(info.get("cursor", "")), base.floor, self.clock)
+        return self._plan(source, fan.call, cscope, parent=pid, trigger=str(pending.get("trigger", "")),
+                          baseline=bool(pending.get("baseline")))
 
     def _fan_plan(self, source: Source, record: dict[str, object], rid: str, *, parents: dict[str, object], scope: Scope,
                   baseline: bool) -> _Plan | None:
@@ -1088,17 +1159,25 @@ class Watcher:
         # A parent read for the first time is read now. With a time floor its children are judged by time (a reply
         # posted while the watch started still fires); with `prime` and no floor, the first read is a baseline. The
         # trigger is stored only after a successful read, so a failed read is retried.
+        baseline_read = first and (bool(scope.floor) or (fan.prime and not source.initial))
         cscope = Scope(record, {**scope.roots, "parent": record}, str(info.get("cursor", "")), scope.floor, self.clock)
-        return self._plan(source, fan.call, cscope, parent=rid, trigger=trigger,
-                          baseline=first and (bool(scope.floor) or fan.prime))
+        plan = self._plan(source, fan.call, cscope, parent=rid, trigger=trigger, baseline=baseline_read)
+        # The read is owed until it succeeds: saved with the parent, so an incremental parent query that does not list
+        # this parent again still gets it read (and a failure is retried and counted).
+        parents[rid] = {**info, "pending": {"trigger": trigger, "record": record, "baseline": baseline_read,
+                                            "item": scope.roots.get("item")}}
+        return plan
 
-    def _run_fanout(self, plans: Sequence[_Plan]) -> list[Event]:
+    def _run_fanout(self, plans: Sequence[_Plan]) -> tuple[list[Event], dict[str, str]]:
+        """Run the owed fanout reads. Returns the events and, per source, the first failure (the read stays owed)."""
         results = self._execute(plans)
         events: list[Event] = []
+        failures: dict[str, str] = {}
         for plan, result in zip(plans, results, strict=True):
             source, fan = plan.source, plan.source.fanout
             assert fan is not None and plan.scope is not None
             if isinstance(result, ToolFailed):
+                failures.setdefault(source.name, result.reason)
                 self.say(f"{source.name}: fanout read for {plan.parent} failed (retried next poll): {_short(result.reason)}")
                 continue
             snap = self._snapshot_source(source)
@@ -1112,11 +1191,12 @@ class Watcher:
                                     fp_t=fan.fingerprint or source.fingerprint, emit={**source.emit, **fan.emit})
             except ExtractError as exc:
                 self._rollback(source, snap)
+                failures.setdefault(source.name, f"fanout answer unreadable: {exc}")
                 self.say(f"{source.name}: fanout answer for {plan.parent} unreadable (retried next poll): {_short(str(exc))}")
                 continue
-            parents[plan.parent] = {**info, "trigger": plan.trigger, "polled": True}
+            parents[plan.parent] = {**{k: v for k, v in info.items() if k != "pending"}, "trigger": plan.trigger, "polled": True}
             events += new
-        return events
+        return events, failures
 
     def _diff(self, source: Source, records: Sequence[dict[str, object]], stream: dict[str, object], scope: Scope, *,
               baseline: bool, id_t: str, cursor_t: str | None, fp_t: str | None, emit: Mapping[str, object]
@@ -1181,7 +1261,8 @@ class Watcher:
         text = merged.get("text")
         if isinstance(text, str) and self.max_text and len(text) > self.max_text:
             merged["text"] = text[: self.max_text - 1] + "…"
-        return Event(event_id(source.name, rid, change, fp), change, self.name, source.name, rid, merged)
+        scope_id = ":".join([source.name, source.target, self.namespace])
+        return Event(event_id(scope_id, rid, change, fp), change, self.name, source.name, rid, merged)
 
     def _failed(self, source: Source, reason: str, what: str = "read") -> None:
         """Count a failed poll of `source`. Reaching the limit is recorded and raised by `poll` once every other
@@ -1258,6 +1339,7 @@ class Options:
     max_failures: int = 3
     state: Path | None = None
     since: float | None = None
+    since_text: str = ""  # --since as written (part of the identity)
     include_self: bool = False
     exec: str = ""
     webhook: str = ""
@@ -1315,6 +1397,7 @@ def _options_from(raw: Mapping[str, object], base: Options) -> Options:
             out.state = Path(str(value)).expanduser()
         elif name == "since":
             out.since = parse_since(value)
+            out.since_text = str(value)
         elif name in ("exec", "webhook", "webhook_secret"):
             setattr(out, name, str(value))
     return out
@@ -1331,13 +1414,33 @@ class Built:
     interval: float
     identity: str = ""
     state_name: str = ""
+    namespace: str = ""  # a hash of the routing context: event ids of the same target differ per profile
 
 
-def _built(name: str, sources: list[Source], options: Options, *, plain_state: bool) -> Built:
-    """Overrides win: `--interval` over every source's own; otherwise the shortest source interval is reported."""
+def _built(name: str, sources: list[Source], options: Options, context: Mapping[str, object], *, plain_state: bool) -> Built:
+    """Overrides win: `--interval` over every source's own; otherwise the shortest source interval is reported.
+    The identity covers every source, `include_self`, the `--since` given (as written, so `2h` stays the same) and
+    the routing context (profile, project folder, Chrome, built-ins, denied servers, extra MCP configs)."""
     interval = options.interval or min((s.interval or DEFAULT_INTERVAL for s in sources), default=DEFAULT_INTERVAL)
-    identity = hashlib.sha256(json.dumps([[s.name, s.identity] for s in sources] + [options.include_self]).encode()).hexdigest()
-    return Built(name, sources, options, interval, identity, name if plain_state else f"{name}-{identity[:12]}")
+    ctx = {k: v for k, v in sorted(context.items()) if v not in (None, "", False, [], ())}
+    namespace = hashlib.sha256(json.dumps(ctx, sort_keys=True, default=str).encode()).hexdigest()[:16] if ctx else ""
+    identity = hashlib.sha256(json.dumps([[s.name, s.identity] for s in sources] + [options.include_self, options.since_text, ctx],
+                                         sort_keys=True, default=str).encode()).hexdigest()
+    plain = plain_state and not ctx and not options.since_text
+    return Built(name, sources, options, interval, identity, name if plain else f"{name}-{identity[:12]}", namespace)
+
+
+def _apply_overrides(overrides: Mapping[str, object] | None, base: Options) -> Options:
+    """Command-line options win. An explicit mode clears the opposite mode a named watch set; two explicit modes
+    stay, and `run` refuses them."""
+    raw = dict(overrides or {})
+    out = _options_from(raw, base)
+    given = {k.replace("-", "_") for k, v in raw.items() if v}
+    if "once" in given and "follow" not in given:
+        out.follow = False
+    if "follow" in given and "once" not in given:
+        out.once = False
+    return out
 
 
 def _source_from_entry(name: str, entry: Mapping[str, object], params: Mapping[str, object], recipe_file: str | None,
@@ -1359,9 +1462,12 @@ def _source_from_entry(name: str, entry: Mapping[str, object], params: Mapping[s
 def build_watch(*, name: str | None = None, recipe: str | None = None, recipe_file: str | None = None,
                 spec: Mapping[str, object] | None = None, params: Mapping[str, object] | None = None,
                 config: Config | None = None, filters: Filters | None = None, options: Options | None = None,
-                overrides: Mapping[str, object] | None = None) -> Built:
+                overrides: Mapping[str, object] | None = None, context: Mapping[str, object] | None = None) -> Built:
     """Compile a watch from exactly one of: a named watch in the config (`name`), a recipe (`recipe` / `recipe_file`)
-    or an ad-hoc source `spec`. `overrides` are option keys given on the command line (they win)."""
+    or an ad-hoc source `spec`. `overrides` are option keys given on the command line (they win). `context` is the
+    client's routing (profile, cwd, chrome, ...): it is part of the identity, so state and events never mix across
+    profiles."""
+    routing = dict(context or {})
     flt = filters or Filters()
     given = dict(params or {})
     base = options or Options()
@@ -1386,25 +1492,25 @@ def build_watch(*, name: str | None = None, recipe: str | None = None, recipe_fi
                 raise WatchSpecError(f"watch {name!r} has several sources; set parameters per source in the config")
         else:
             sources = [_source_from_entry(name, entry, given, recipe_file, flt)]
-        opts = _options_from(overrides or {}, opts)
-        return _built(name, sources, opts, plain_state=not given)
+        opts = _apply_overrides(overrides, opts)
+        return _built(name, sources, opts, routing, plain_state=not given)
     if recipe is not None or recipe_file is not None:
         found = find_recipe(recipe or "", recipe_file)
         label = str(found.get("name") or recipe or "recipe")
-        opts = _options_from(overrides or {}, base)
+        opts = _apply_overrides(overrides, base)
         group = found.get("sources")
         if isinstance(group, dict):
             sources = [_source_from_entry(str(k), _mapping(v, f"sources.{k}"), given if len(group) == 1 else {}, recipe_file, flt)
                        for k, v in group.items()]
         else:
             sources = [compile_source(label, {k: v for k, v in found.items() if k != "name"}, given, flt)]
-        return _built(label, sources, opts, plain_state=False)
+        return _built(label, sources, opts, routing, plain_state=False)
     if spec is None:
         raise WatchSpecError("nothing to watch: give a named watch, @recipe, or <server> <tool>")
     label = str(spec.get("name") or "watch")
     source = compile_source(label, {k: v for k, v in spec.items() if k != "name"}, given, flt)
-    opts = _options_from(overrides or {}, base)
-    return _built(label, [source], opts, plain_state=False)
+    opts = _apply_overrides(overrides, base)
+    return _built(label, [source], opts, routing, plain_state=False)
 
 
 # --- Actions ----------------------------------------------------------------------------------------------------
@@ -1560,13 +1666,62 @@ class _Outbox:
             save()
 
 
+class StateLock:
+    """An exclusive lock on the stable sibling `<state>.lock`, taken before the state is read and held through
+    delivery, so two runs never read, diff and claim the same events. `wait` seconds are allowed for another run
+    to finish (a `--once` from cron), then the run is refused."""
+
+    def __init__(self, path: Path, wait: float = 0.0):
+        self.path = path.with_name(path.name + ".lock")
+        self.wait = wait
+        self._handle: IO[str] | None = None
+
+    def __enter__(self) -> StateLock:
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        handle = os.fdopen(fd, "r+")
+        deadline = time.monotonic() + self.wait
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    handle.close()
+                    raise WatchError(f"{self.path.with_suffix('')} is in use by another watch (lock {self.path}); "
+                                     "use another --state, or wait for that watch to stop") from None
+                time.sleep(0.05)
+        self._handle = handle
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        if self._handle is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
+            self._handle.close()
+            self._handle = None
+
+
+ONCE_LOCK_WAIT = 120.0
+
+
+def _read_state(path: Path) -> dict[str, object] | None:
+    if not path.exists():
+        return None
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise WatchError(f"cannot read state {path}: {exc}") from None
+    return saved if isinstance(saved, dict) else None
+
+
 def run(built: Built, *, client: CallClient | None = None, out: IO[str] | None = None, err: IO[str] | None = None,
         pretty: bool = False, policy: ReadOnlyPolicy | None = None, strict: bool = False,
         coalesce_ttl: float | None = None, clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep) -> int:
     """Run a compiled watch the way the CLI does. Returns the exit code: 0 (events, or --follow/--once done),
-    1 (a source keeps failing, or a model call was detected), 3 (--timeout with no event; --once with nothing new
-    prints `[]` and exits 0), 5 (--once with changes and --exit-nonzero-on-changes)."""
+    1 (a source keeps failing, a model call was detected, or the state is in use), 3 (--timeout with no event;
+    --once with nothing new prints `[]` and exits 0), 5 (--once with changes and --exit-nonzero-on-changes)."""
     stdout = out or sys.stdout
     say = log_to(err or sys.stderr)
     opts = built.options
@@ -1575,22 +1730,35 @@ def run(built: Built, *, client: CallClient | None = None, out: IO[str] | None =
     path = opts.state
     if path is None and (opts.follow or opts.once):
         path = state_path(built.state_name)
+    lock = StateLock(path, ONCE_LOCK_WAIT if opts.once else 0.0) if path is not None else contextlib.nullcontext()
+    try:
+        with lock:
+            return _run_locked(built, path, client=client, stdout=stdout, say=say, pretty=pretty, policy=policy,
+                               strict=strict, coalesce_ttl=coalesce_ttl, clock=clock, sleep=sleep)
+    except WatchSpecError:
+        raise
+    except WatchError as exc:
+        say(f"{built.name}: error: {exc}")
+        return EXIT_FAILED
+
+
+def _run_locked(built: Built, path: Path | None, *, client: CallClient | None, stdout: IO[str], say: Callable[[str], None],
+                pretty: bool, policy: ReadOnlyPolicy | None, strict: bool, coalesce_ttl: float | None,
+                clock: Callable[[], float], sleep: Callable[[float], None]) -> int:
+    opts = built.options
     actions = Actions(opts, say, built.name)
     outbox = _Outbox(opts, actions, say)
     watcher = Watcher(built.sources, name=built.name, client=client, max_failures=opts.max_failures, since=opts.since,
                       max_text=opts.max_text, include_self=opts.include_self, policy=policy, strict=strict, say=say,
-                      clock=clock, coalesce_ttl=coalesce_ttl, interval=opts.interval)
-    if path is not None and path.exists():
-        try:
-            saved = json.loads(path.read_text())
-        except (OSError, ValueError) as exc:
-            raise WatchError(f"cannot read state {path}: {exc}") from None
-        if isinstance(saved, dict) and saved.get("identity") == built.identity:
-            watcher.load_state(saved)
-            outbox.load(saved)
-        elif isinstance(saved, dict):
-            say(f"{built.name}: {path} holds the state of another watch (target, parameters, filters or profile "
-                "differ); starting fresh, and none of its saved deliveries are sent")
+                      clock=clock, coalesce_ttl=coalesce_ttl, interval=opts.interval, namespace=built.namespace)
+    saved = _read_state(path) if path is not None else None
+    if saved is not None and saved.get("identity") == built.identity:
+        watcher.load_state(saved)
+        outbox.load(saved)
+    elif saved is not None:
+        say(f"{built.name}: {path} holds the state of another watch (target, parameters, filters, --since or "
+            "profile differ); starting fresh (it is replaced only after a successful poll), and none of its saved "
+            "deliveries are sent")
 
     def save() -> None:
         if path is not None:
@@ -1600,11 +1768,17 @@ def run(built: Built, *, client: CallClient | None = None, out: IO[str] | None =
         stdout.write(json.dumps(value, ensure_ascii=False, indent=None if one_line or not pretty else 2) + "\n")
         stdout.flush()
 
-    def poll(sources: Sequence[Source] | None = None) -> tuple[list[Event], str | None]:
+    def polls() -> int:
+        return sum(watcher.polled(s) for s in built.sources)
+
+    def poll(sources: Sequence[Source] | None = None) -> tuple[list[Event], str | None, bool]:
+        """(events, fatal failure, whether any source read successfully: only then is the poll committed)."""
+        before = polls()
         try:
-            return watcher.poll(sources), None
+            events, failure = watcher.poll(sources), None
         except WatchFailed as exc:
-            return exc.events, str(exc)
+            events, failure = exc.events, str(exc)
+        return events, failure, polls() > before
 
     deadline = clock() + opts.timeout if opts.timeout is not None else None
     stop = threading.Event()
@@ -1619,26 +1793,27 @@ def run(built: Built, *, client: CallClient | None = None, out: IO[str] | None =
         if outbox:  # deliveries owed from an interrupted run go out first
             outbox.flush(save, attempts=1)
         if opts.once:
-            events, failure = poll(built.sources)
+            events, failure, progressed = poll(built.sources)
+            failed = [s.name for s in built.sources if not watcher.polled(s)]
+            if not progressed:
+                say(f"{built.name}: every source failed; the saved state is unchanged" + (f" ({failure})" if failure else ""))
+                return EXIT_FAILED
             outbox.add(events)
             save()  # the new seen ids and the deliveries they owe, in one write
             emit([e.to_json() for e in events], False)
             outbox.flush(save, attempts=WEBHOOK_ATTEMPTS)
-            failed = [s.name for s in built.sources if not watcher.polled(s)]
             if failed:
                 say(f"{built.name}: failed this run, saved state unchanged: {', '.join(failed)}" + (f" ({failure})" if failure else ""))
-            if len(failed) == len(built.sources):
-                return EXIT_FAILED
             return EXIT_CHANGES if events and opts.exit_nonzero_on_changes else EXIT_OK
         announced = False
         while True:
-            events, failure = poll()
-            if not announced and any(watcher.polled(s) for s in built.sources):
+            events, failure, progressed = poll()
+            if progressed and not announced:
                 announced = True
                 say(f"{built.name}: watching {labels} every {built.interval:g}s (no model calls)")
-            if events:
+            if progressed:
                 outbox.add(events)
-            save()
+                save()  # never on a poll where nothing was read: another watch's file stays as it was
             if events:
                 emit(batch_payload(events, built.name) if opts.follow else [e.to_json() for e in events], opts.follow)
             if opts.follow:
@@ -1668,15 +1843,26 @@ def run(built: Built, *, client: CallClient | None = None, out: IO[str] | None =
     except ModelWasCalled as exc:
         say(f"{built.name}: error: a real model call was detected, stopping: {exc}")
         return EXIT_FAILED
-    except WatchSpecError:
-        raise
-    except WatchError as exc:
-        say(f"{built.name}: error: {exc}")
-        return EXIT_FAILED
     finally:
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
         watcher.close()
+
+
+def _owes(outbox: object) -> bool:
+    return isinstance(outbox, dict) and any(isinstance(v, dict) and v.get("events") for v in outbox.values())
+
+
+def client_context(client: object) -> dict[str, object]:
+    """The routing context of a `Client` (profile, cwd, chrome, built-ins, deny, extra MCP configs), for identity."""
+    options = getattr(client, "options", None)
+    to_json = getattr(options, "to_json", None)
+    if not callable(to_json):
+        return {}
+    raw = to_json()
+    if not isinstance(raw, dict):
+        return {}
+    return {k: raw[k] for k in ("profile", "cwd", "chrome", "builtin_tools", "deny", "mcp_config") if raw.get(k)}
 
 
 def watch(server: str | None = None, tool: str | None = None, input: Mapping[str, object] | None = None, *,
@@ -1688,10 +1874,12 @@ def watch(server: str | None = None, tool: str | None = None, input: Mapping[str
           include_self: bool = False, since: float | str | None = None, interval: float | None = None,
           timeout: float | None = None, once: bool = False, state: str | os.PathLike[str] | None = None,
           max_failures: int = 3, parser: Callable[[str], object] | None = None, client: CallClient | None = None,
-          coalesce_ttl: float | None = None, say: Callable[[str], None] | None = None) -> Iterator[list[Event]]:
+          coalesce_ttl: float | None = None, say: Callable[[str], None] | None = None,
+          policy: ReadOnlyPolicy | None = None, strict: bool = False, config: Config | None = None) -> Iterator[list[Event]]:
     """Yield each non-empty batch of events, until `timeout` (seconds) or forever. `once` polls one time (against
     `state`) and yields that batch, even when empty. With `state`, a batch is saved as seen once the loop asks for
-    the next one (or stops), so a crash before you received it reports it again.
+    the next one (or stops), so a crash before you received it reports it again; the state file is locked while
+    the generator runs, and deliveries a command-line run still owes (its outbox) are kept, never dropped.
 
         for events in watch(recipe="chat-thread", params={"url": "https://..."}, contains=["approved"]):
             print(events[0]["author"], events[0]["text"])
@@ -1700,9 +1888,10 @@ def watch(server: str | None = None, tool: str | None = None, input: Mapping[str
                             id="{{key}}", fingerprint="{{fields.updated}}", edits=True):
             ...
 
-    Raises WatchError when a source keeps failing (after yielding what the other sources found), WatchSpecError for a
-    bad spec, ModelWasCalled at once. `parser` turns an answer's text into records (a list of dicts) or into text for
-    `extract`."""
+    The configured `read_only` rules apply as on the command line (`policy` replaces them; `strict` requires every
+    tool to pass read-only mode). Raises WatchError when a source keeps failing (after yielding what the other
+    sources found), WatchSpecError for a bad spec, ModelWasCalled at once. `parser` turns an answer's text into
+    records (a list of dicts) or into text for `extract`."""
     if server is not None or resource is not None:
         adhoc: dict[str, object] = {"server": server or "", "tool": tool or "", "input": dict(input or {})}
         if resource is not None:
@@ -1712,40 +1901,56 @@ def watch(server: str | None = None, tool: str | None = None, input: Mapping[str
             if value:
                 adhoc[key] = value
         spec = {**adhoc, **(spec or {})}
+    try:
+        cfg = config if config is not None else load_config()
+    except ConfigError as exc:
+        raise WatchSpecError(str(exc)) from None
     options = Options(interval=interval, timeout=timeout, max_failures=max_failures, include_self=include_self,
-                      since=parse_since(since) if since is not None else None, once=once,
+                      since=parse_since(since) if since is not None else None,
+                      since_text=str(since) if since is not None else "", once=once,
                       state=Path(state).expanduser() if state is not None else None)
     built = build_watch(name=name, recipe=recipe, recipe_file=recipe_file, spec=spec if name is None and recipe is None
-                        and recipe_file is None else None, params=params, options=options,
-                        filters=Filters(where, contains, regex, edits or None, initial or None, parser))
+                        and recipe_file is None else None, params=params, options=options, config=cfg,
+                        filters=Filters(where, contains, regex, edits or None, initial or None, parser),
+                        context=client_context(client))
     opts = built.options
     path = opts.state
-    with Watcher(built.sources, name=built.name, client=client, max_failures=opts.max_failures, since=opts.since,
-                 max_text=opts.max_text, include_self=opts.include_self, say=say, coalesce_ttl=coalesce_ttl,
-                 interval=opts.interval) as watcher:
-        if path is not None and path.exists():
-            with contextlib.suppress(OSError, ValueError):
-                saved = json.loads(path.read_text())
-                if isinstance(saved, dict) and saved.get("identity") == built.identity:
-                    watcher.load_state(saved)
+    lock = StateLock(path, ONCE_LOCK_WAIT if once else 0.0) if path is not None else contextlib.nullcontext()
+    with lock, Watcher(built.sources, name=built.name, client=client, max_failures=opts.max_failures, since=opts.since,
+                       max_text=opts.max_text, include_self=opts.include_self, say=say, coalesce_ttl=coalesce_ttl,
+                       interval=opts.interval, namespace=built.namespace,
+                       policy=policy if policy is not None else ReadOnlyPolicy.from_config(cfg), strict=strict) as watcher:
+        kept_outbox: object = None
+        saved = _read_state(path) if path is not None else None
+        if saved is not None and saved.get("identity") == built.identity:
+            watcher.load_state(saved)
+            kept_outbox = saved.get("outbox")
+        elif saved is not None and _owes(saved.get("outbox")):
+            raise WatchError(f"{path} belongs to another watch and still owes deliveries; use another state file")
 
         def save() -> None:
             if path is not None:
-                write_atomic(path, {**watcher.snapshot(), "identity": built.identity})
+                data = {**watcher.snapshot(), "identity": built.identity}
+                if kept_outbox is not None:
+                    data["outbox"] = kept_outbox  # deliveries a command-line run owes: kept for it to send
+                write_atomic(path, data)
 
         deadline = time.monotonic() + opts.timeout if opts.timeout is not None else None
         while True:
             failure: WatchFailed | None = None
+            before = sum(watcher.polled(s) for s in built.sources)
             try:
                 events = watcher.poll(built.sources if once else None)
             except WatchFailed as exc:
                 events, failure = exc.events, exc
+            progressed = sum(watcher.polled(s) for s in built.sources) > before
             if events or once:
                 try:
                     yield events
                 finally:
-                    save()
-            else:
+                    if progressed:
+                        save()
+            elif progressed:
                 save()
             if failure is not None:
                 raise failure

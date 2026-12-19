@@ -278,6 +278,10 @@
               },
               "refresh_every": {
                 "type": "number"
+              },
+              "on_empty": {
+                "type": "string",
+                "description": "the failure reported when a required step finds nothing"
               }
             },
             "required": [
@@ -727,6 +731,10 @@
               },
               "refresh_every": {
                 "type": "number"
+              },
+              "on_empty": {
+                "type": "string",
+                "description": "the failure reported when a required step finds nothing"
               }
             },
             "required": [

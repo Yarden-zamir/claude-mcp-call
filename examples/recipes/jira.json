@@ -31,15 +31,19 @@
             "fields": {
               "cloud_id": "id",
               "site_url": "url"
-            }
-          }
+            },
+            "where": [
+              "cloud_id = {{params.cloud_id or cloud_id}}"
+            ]
+          },
+          "on_empty": "no accessible Atlassian site has cloud_id {{params.cloud_id}} (or none is accessible)"
         }
       ],
       "poll": {
         "server": "{{params.server}}",
         "tool": "searchJiraIssuesUsingJql",
         "input": {
-          "cloudId": "{{params.cloud_id or setup.site.cloud_id or setup.site.cloudId}}",
+          "cloudId": "{{setup.site.cloud_id}}",
           "jql": "{{params.jql}}",
           "maxResults": 25
         }
@@ -90,15 +94,19 @@
             "fields": {
               "cloud_id": "id",
               "site_url": "url"
-            }
-          }
+            },
+            "where": [
+              "cloud_id = {{params.cloud_id or cloud_id}}"
+            ]
+          },
+          "on_empty": "no accessible Atlassian site has cloud_id {{params.cloud_id}} (or none is accessible)"
         }
       ],
       "poll": {
         "server": "{{params.server}}",
         "tool": "searchJiraIssuesUsingJql",
         "input": {
-          "cloudId": "{{params.cloud_id or setup.site.cloud_id}}",
+          "cloudId": "{{setup.site.cloud_id}}",
           "jql": "{{params.jql}}",
           "maxResults": 25
         }
@@ -120,7 +128,7 @@
         "server": "{{params.server}}",
         "tool": "getJiraIssue",
         "input": {
-          "cloudId": "{{params.cloud_id or setup.site.cloud_id}}",
+          "cloudId": "{{setup.site.cloud_id}}",
           "issueIdOrKey": "{{parent.key}}",
           "fields": [
             "comment"
@@ -144,7 +152,8 @@
         }
       },
       "emit": {
-        "kind": "jira"
+        "kind": "jira",
+        "permalink": "{{setup.site.site_url}}/browse/{{key}}"
       }
     }
   }
