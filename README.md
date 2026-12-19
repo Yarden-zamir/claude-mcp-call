@@ -6,17 +6,28 @@ Claude Code, with no model call and no tokens.
 It uses the connections Claude Code already has: plugins, `claude mcp add` servers and claude.ai connectors with
 their logins. It never reads Claude Code credentials; it only drives the `claude` CLI.
 
-> v1.0 is in progress. Shipped: the engine (`Worker`), config, registry, `--verify`, the shared daemon,
-> `Client`, the `cmcp` CLI and the MCP proxy (`cmcp mcp`). `watch` follows.
+Four ways in, one warm shared daemon behind them:
+
+| You want to | Use |
+|---|---|
+| Call a tool or read a resource from a shell | `cmcp <server> <tool> key=value ...` |
+| Give another agent (Codex, Gemini, Cursor, T3 Code) Claude Code's servers | `cmcp mcp --read-only` |
+| Wait for a reply, a reaction, a mail or a status change, with no model | `cmcp watch ...` |
+| Do any of that from Python | `Client`, `watch()` |
+
+**Give agents `--read-only`** (see [Read-only mode](#read-only-mode-use-it-for-agents)) unless they must write.
 
 ## Install
 
 ```sh
+brew install yarden-zamir/tap/claude-mcp-call        # or:
 uv tool install git+https://github.com/Yarden-zamir/claude-mcp-call
 ```
 
 Requires Python 3.15+ and [Claude Code](https://code.claude.com) on `PATH`, logged in. Zero Python dependencies.
-Installs two identical commands: `cmcp` and `claude-mcp-call`.
+Installs two identical commands: `cmcp` and `claude-mcp-call`. The Homebrew commands run Python with `-P`, so a
+`claude_mcp_call.py` in the current folder never replaces the package. Homebrew also installs the example recipes
+(`$(brew --prefix)/share/claude-mcp-call/recipes`) and points `@recipe` lookups at them.
 
 ## Command line
 
@@ -31,6 +42,7 @@ cmcp call ls some_tool                           # explicit form, when a server 
 cmcp builtin WebFetch url=https://example.com prompt=raw
 cmcp resources [chat]  /  cmcp resource chat file:///notes.md
 cmcp batch < calls.jsonl                         # {"id", "server", "tool", "input"} per line -> one result per line
+cmcp watch @recipe [k=v] | NAME | <server> <tool> # wait for new records ($0), see "Watch" below
 cmcp emit-pyi chat > chat_tools.pyi              # typed Protocol stub for IDEs and ty
 cmcp daemon status|stop|restart|refresh
 cmcp doctor                                      # Python, Claude Code, config, profiles, daemon, every server
@@ -113,6 +125,138 @@ in the profile it resolved in, so an alias, slug or another profile can never ta
 `cmcp daemon refresh`). In read-only mode the resource tools need a `server` input (`cmcp builtin
 ListMcpResourcesTool server=chat`); `cmcp --read-only resources` lists server by server.
 
+## Watch: wake up only when something changes
+
+`cmcp watch` polls any tool or resource through the warm daemon, turns each answer into records, and reports only
+new (or, with `--edits`, changed) records. No model runs, so a watch costs $0 however long it waits. An agent runs
+it as a background shell command; the command's exit wakes the agent.
+
+```sh
+# Any tool, ad hoc: records from JSON, identity and change fields by dotted path
+cmcp watch tracker searchIssues jql='assignee = currentUser()' --items data.issues --id key --fp fields.status.name --edits
+
+# A recipe: parameters in, records out (cmcp watch --list shows what is installed)
+cmcp watch @slack-thread url=https://acme.slack.com/archives/C123/p1796220616163369 --timeout 2h
+cmcp watch @slack-reactions url=https://acme.slack.com/archives/C123/p1796220616163369 emoji=white_check_mark
+cmcp watch @slack-channel channel=C123 --contains outage --follow --exec 'terminal-notifier -message "$(cat)"'
+cmcp watch @slack-dms --contains deploy
+cmcp --chrome watch @chrome-page-text tab=123 --contains "Deploy complete"
+cmcp watch --resource docs file:///status.md --format text
+
+# A named watch from config.json, here several sources at once
+cmcp watch radar --once --exit-nonzero-on-changes
+```
+
+### Modes and exit codes
+
+| Mode | Prints | Exit |
+|---|---|---|
+| wait (default) | the first batch, as a JSON array of events | `0`; `3` on `--timeout` |
+| `--follow` | one JSON line per batch (`{"event_id", "watch", "count", "events"}`) until stopped | `0` on Ctrl-C or SIGTERM |
+| `--once` | the events since the saved state (`[]` when none) | `0`; `5` with changes and `--exit-nonzero-on-changes` |
+
+Any mode exits `1` when a source fails `--max-failures` polls in a row (default 3): a watch that cannot read never
+looks like a quiet one. A rate-limit answer waits instead (60 s, growing to 300 s) and fails only when it never
+clears. Usage errors exit `2`. With `--once`, a failed source keeps its saved state, the other sources still
+update, and the command exits `1` only when every source failed.
+
+Each event is the record's fields plus `event_id`, `change` (`new` or `edited`), `watch`, `source` and `key` (the
+record id). `event_id` is the same for the same record and change on every run, so receivers can drop repeats.
+
+### Options
+
+- Filters (all must pass): `--contains TEXT` (any, ignoring case), `--regex RE` (any), `--where EXPR`
+  (`field=value`, `!=`, `>`, `>=`, `<`, `<=`, `~` regex, `in a,b`, `not in`, bare `field`, `!field`).
+  `--contains` and `--regex` read the record's `text` field, or the whole record when there is none.
+- `--include-self` drops a recipe's "not my own records" filter. `--edits` also reports changed records.
+  `--initial` also reports what is there at the first poll. `--since 2h|EPOCH|ISO` reports records after that time.
+- State: `--follow` and `--once` keep state in `$XDG_STATE_HOME/claude-mcp-call/watches/<name>.json` (written
+  atomically, `0600`), or in `--state FILE`. A restart never repeats an event.
+- Actions per batch: `--exec CMD` (the batch JSON on stdin; never retried, a retry could repeat a side effect) and
+  `--webhook URL`. With `--webhook-secret SECRET` (or `$CMCP_WEBHOOK_SECRET`; `${VAR}` expands) every POST carries
+  `X-Watch-Signature: sha256=<HMAC-SHA256 of the body>` and `X-Watch-Event-Id`. A failed POST is retried: three
+  times in wait and once modes, and on every later poll in `--follow` (pending batches survive restarts).
+  `--cooldown S` spaces action runs in `--follow`.
+- `--interval S` (default: the recipe's, else 10), `--timeout DUR`, `--coalesce-ttl S` (identical reads within S
+  seconds share one upstream call across every watcher on the daemon; default 3), `--max-text N`.
+- A watch only runs reads. A tool whose name has a write or action word (see read-only mode) is refused before
+  anything runs; permit a read tool with such a name through `read_only.allow`. With `--read-only`, every polled
+  tool must pass the full read-only classifier.
+
+### Recipes
+
+A recipe is pure JSON: no code, no vendor logic in `cmcp`. `@name` looks in `$CMCP_RECIPES_PATH`, then
+`~/.config/claude-mcp-call/recipes/*.json`, then the repository's `examples/recipes` (when run from a checkout).
+`--recipe FILE [@name]` loads one file. A file holds one recipe or `{"recipes": {"name": {...}}}`.
+
+The examples in [`examples/recipes`](examples/recipes) cover Slack (`slack-thread`, `slack-reactions`,
+`slack-channel` with replies inside its threads, `slack-dms` read directly from your active DMs, `slack-dms-search`,
+`slack-mentions`, `slack-my-threads`, `slack-search`), Microsoft 365 (`m365-mail`, `m365-calendar`, `m365-teams`),
+Jira (`jira-issues`, `jira-comments`), Grafana (`grafana-alert-groups`, `grafana-incidents`) and Claude in Chrome
+(`chrome-page-text`, `chrome-console`). Measured on the live Slack battery (`tests/e2e`): a thread reply woke the
+waiter 4.8 s after it was sent, a reaction 5.2 s, a reply inside a channel thread 4.0 s, a DM through the direct
+DM read 8.9 s and the same DM through Slack search 13.9 s.
+
+A source has these keys (a recipe is a source with `params`; a named watch may combine several in `sources`):
+
+```json
+{
+  "description": "new replies in one thread",
+  "interval": 5,
+  "params": {"url": {"regex": "archives/(?P<channel>[A-Z0-9]+)/p(?P<a>\\d{10})(?P<b>\\d{6})"},
+             "emoji": {"description": "only these", "where": "emoji in {{params.emoji}}"}},
+  "setup": [{"as": "me", "server": "chat", "tool": "read_profile", "refresh_every": 600,
+             "extract": {"format": "blocks", "fields": {"uid": "^User ID:\\s*(\\S+)"}}}],
+  "poll": {"server": "chat", "tool": "read_thread",
+           "input": {"channel": "{{params.channel}}", "ts": "{{params.a + '.' + params.b}}", "oldest": "{{cursor or floor}}"}},
+  "extract": {"format": "blocks", "unwrap": ["messages"], "split": "\\n(?=--- Reply )",
+              "fields": {"ts": "^TS:\\s*([\\d.]+)", "author_id": "\\((U\\w+)\\)", "text": "^> (.*)"}},
+  "id": "{{ts}}", "cursor": "{{ts}}", "floor": "{{epoch}}", "fingerprint": "{{text}}",
+  "not_self": ["author_id != {{setup.me.uid}}"],
+  "emit": {"kind": "thread"}
+}
+```
+
+- `params`: `default`, `required`, `description`; a `regex` adds its named groups as parameters (an explicit
+  parameter wins); a `where` filter applies only when the parameter is given. Pass them as `key=value`.
+- `setup`: calls before the poll, run in order (a step may use earlier ones), each result available as
+  `{{setup.<as>}}` (the first record, or every record with `"many": true`). `refresh_every` re-runs a step.
+- `poll`: one call (`server` + `tool` + `input`, or `"resource": {"server", "uri"}`). `foreach` names setup lists
+  to call once per item, in parallel (`{{item.*}}`, each with its own `{{cursor}}`); `key` and `max` bound it.
+  `paginate` (`param`, `cursor_path` or `cursor_regex`, `max_pages`) follows next-page cursors. `parser_cmd` pipes
+  the raw answer through a shell filter. An input value that renders empty is left out.
+- `extract`: `json` (`items` dotted path, or a list of paths tried in order; `fields` by dotted path), `ndjson`
+  (newline-separated or concatenated objects), `blocks` (`split`, `pattern` with named groups, `fields` by regex
+  with `sub`, `type`, `default`, `from`; `each` makes one record per repeated match; `context` reads fields once
+  from the whole answer), `text` (the whole answer is one record; a change is an edit). `unwrap` takes the text out
+  of a JSON wrapper. `where` drops records before they are seen.
+- `id`, `fingerprint` (what counts as an edit), `cursor` (a growing value). The first poll of each stream is the
+  baseline and reports nothing, unless the source has a `floor` and the record's `cursor` is after it: then
+  records are judged by time, so nothing posted after the watch started is lost, even in a thread read for the
+  first time.
+- `fanout`: a second read per record, in one parallel batch, when the record is new or its `trigger` changed
+  (`when` filters which records qualify; `{{parent.*}}` is that record; `max` bounds a poll). Its records go
+  through the same differ. `prime: true` reads a parent once as a baseline the first time it is seen.
+- `where`, `contains`, `regex` filters, `not_self` (dropped by `--include-self`), `emit` (fields added to events),
+  `edits`, `seen_as` (sources with the same value share one seen list, so they never report a record twice).
+
+Templates are a small expression language, never `eval`: names (`fields.status.name`, `params.url`,
+`setup.me.uid`, `item.x`, `parent.ts`, `record.x`), `'strings'`, numbers, `a + b`, `a or b` (first non-empty),
+parentheses, and filters (`| lower`, `upper`, `strip`, `nodot`, `int`, `float`, `json`, `len`, `first`, `last`,
+`join:SEP`, `split:SEP`, `default:X`, `replace:A:B`, `truncate:N`, `urlencode`). Built-ins: `now`, `epoch`,
+`today`, `days_ago:N`, `epoch_ago:S`, `iso_ago:S`, `cursor`, `floor`. A string that is exactly one `{{...}}`
+keeps its type.
+
+### Named watches and groups
+
+`watches` in `~/.config/claude-mcp-call/config.json` names watches. A watch is a source (ad hoc or
+`"recipe": "name"` with `"params"`), or a group under `"sources"`, plus option keys (`follow`, `once`,
+`include_self`, `contains`, `where`, `interval`, `timeout`, `exec`, `webhook`, `webhook_secret`, `cooldown`,
+`state`, `since`, `max_failures`). Command-line options win. `${VAR}` expands when the watch runs. A group polls
+every source in the same parallel batches; each source keeps its own interval and state.
+[`examples/recipes/radar.example.json`](examples/recipes/radar.example.json) is a cross-tool radar (mentions,
+DMs, Jira, mail, calendar, Teams); run `cmcp watch radar --once --exit-nonzero-on-changes` from cron or an agent.
+
 ## Use
 
 ```python
@@ -141,6 +285,23 @@ with Client() as c:                                   # talks to the shared daem
   one upstream call while it runs and reuse its answer for 3 s. Use it for reads only.
 - `Client(daemon=False)` runs its own workers in this process instead, closed with the client.
 - Module-level `call`, `call_many` and `call_each` use a shared daemon client.
+- `watch()` yields batches of `Event`s (`event["text"]`, `event.change`, `event.to_json()`):
+
+  ```python
+  from claude_mcp_call import watch
+
+  for events in watch(recipe="slack-thread", params={"url": "https://..."}, contains=["approved"], timeout=7200):
+      print(events[0]["author"], events[0]["text"])
+      break
+
+  for events in watch("tracker", "searchIssues", {"jql": "assignee = currentUser()"},
+                      extract={"items": "data.issues"}, id="{{key}}", fingerprint="{{fields.updated}}", edits=True):
+      ...
+  ```
+
+  `once=True` (with `state=`) polls one time; `parser=fn` turns an answer's text into records (a list of dicts)
+  for any format the extractors do not cover. `WatchError` means a source keeps failing; `WatchSpecError` a bad
+  spec. `Watcher` is the polling object under both.
 - A tool name that clashes with a `Server` method (`call`, `run`, `schema`, `tools`, `resources`,
   `read_resource`) is reachable as `srv["schema"](...)`.
 
@@ -209,7 +370,8 @@ with Worker() as w:                                   # one warm `claude -p` pro
   missing `tool_result`. Ordinary tool errors come back as `ToolFailed` and the worker stays usable.
 
 Optional config: `~/.config/claude-mcp-call/config.json` (`profiles`, `default_profile`, `aliases`, `deny`,
-`read_only`, `watches`, with `${ENV_VAR}` expansion). Profiles are discovered from `~/.claude`, `~/.claude-*`
+`read_only`, `watches`, with `${ENV_VAR}` expansion; [`config.schema.json`](config.schema.json) describes it, add
+`"$schema"` for editor help). Profiles are discovered from `~/.claude`, `~/.claude-*`
 and `$CLAUDE_CONFIG_DIR`.
 
 ## Prove that no model runs
@@ -232,10 +394,16 @@ Run it again after each Claude Code update.
 One `claude -p --input-format stream-json --output-format stream-json` process per worker, with
 `ANTHROPIC_BASE_URL` pointing at an in-process `127.0.0.1` fake `/v1/messages` server. Each turn is a user
 message with a per-process random sentinel; the fake server answers with synthetic `tool_use` blocks, Claude Code
-runs the tools and sends the `tool_result`s back, and the fake server ends the turn. Nothing in the package makes
-an outbound HTTP request.
+runs the tools and sends the `tool_result`s back, and the fake server ends the turn. The package makes no outbound
+HTTP request except the `cmcp watch --webhook` POSTs to the URL you give.
 
 ## Limits
+
+- Watches poll; they are as fresh as `--interval`. A `floor` compares record times with this machine's clock, so
+  a clock that runs ahead of the server can miss a record posted in the first seconds of a watch.
+- `@slack-dms` reads top-level messages of your active DMs (one with a message in the last `days=7`, newest 8,
+  refreshed every 2 min). A reply inside a DM thread, or a DM channel older than that, is found by
+  `@slack-dms-search` (which lags with Slack search).
 
 - Managed (enterprise) settings can override `ANTHROPIC_BASE_URL`. `--verify` detects this.
 - When a plugin and a claude.ai connector point at the same server, Claude Code suppresses the plugin. Turn off

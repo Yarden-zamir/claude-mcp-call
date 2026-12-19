@@ -1,0 +1,54 @@
+{
+  "description": "Grafana watches through the Grafana MCP server.",
+  "recipes": {
+    "grafana-alert-groups": {
+      "description": "OnCall alert groups: new ones, and state changes",
+      "interval": 60,
+      "params": {
+        "server": {
+          "default": "grafana",
+          "description": "the Grafana server key (cmcp ls)"
+        }
+      },
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "list_alert_groups",
+        "input": {}
+      },
+      "extract": {
+        "format": "auto"
+      },
+      "id": "{{id or pk}}",
+      "fingerprint": "{{state or status}}",
+      "edits": true,
+      "emit": {
+        "kind": "grafana-alert"
+      }
+    },
+    "grafana-incidents": {
+      "description": "Grafana Incident: new incidents and status changes",
+      "interval": 60,
+      "params": {
+        "server": {
+          "default": "grafana",
+          "description": "the Grafana server key (cmcp ls)"
+        }
+      },
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "list_incidents",
+        "input": {}
+      },
+      "extract": {
+        "format": "auto",
+        "items": "incidents"
+      },
+      "id": "{{incidentID or id}}",
+      "fingerprint": "{{status}}|{{severity}}",
+      "edits": true,
+      "emit": {
+        "kind": "grafana-incident"
+      }
+    }
+  }
+}

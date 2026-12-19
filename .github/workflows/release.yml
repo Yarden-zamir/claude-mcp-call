@@ -1,0 +1,33 @@
+name: Release to Homebrew
+
+# Sync the claude-mcp-call formula in Yarden-zamir/homebrew-tap after each published release.
+# Needs the repository secret TOKEN: a token that can push branches and open pull requests in
+# Yarden-zamir/homebrew-tap. Without it, the sync job is skipped.
+on:
+  release:
+    types: [published]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      has_token: ${{ steps.token.outputs.has_token }}
+    steps:
+      - id: token
+        env:
+          TOKEN: ${{ secrets.TOKEN }}
+        run: echo "has_token=$([ -n "$TOKEN" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+  homebrew:
+    needs: check
+    if: needs.check.outputs.has_token == 'true'
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: Yarden-zamir/homebrew-tap/.github/workflows/sync-formula.yml@main
+    with:
+      formula: claude-mcp-call
+      tag: ${{ github.event.release.tag_name }}
+      repository: Yarden-zamir/claude-mcp-call
+    secrets:
+      token: ${{ secrets.TOKEN }}

@@ -1,0 +1,1148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Yarden-zamir/claude-mcp-call/main/config.schema.json",
+  "title": "claude-mcp-call config (~/.config/claude-mcp-call/config.json)",
+  "description": "Every key is optional. Strings may use ${VAR} and ${VAR:-default} from the environment.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "default_profile": {
+      "type": "string",
+      "description": "profile used when a server is connected in several"
+    },
+    "profiles": {
+      "type": "object",
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ]
+          }
+        ]
+      }
+    },
+    "aliases": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "deny": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "read_only": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "watches": {
+      "type": "object",
+      "description": "named watches: cmcp watch NAME",
+      "additionalProperties": {
+        "$ref": "#/$defs/watch"
+      }
+    }
+  },
+  "$defs": {
+    "extract": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "enum": [
+            "auto",
+            "json",
+            "ndjson",
+            "blocks",
+            "text"
+          ]
+        },
+        "unwrap": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "items": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "fields": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "split": {
+          "type": "string"
+        },
+        "pattern": {
+          "type": "string"
+        },
+        "each": {
+          "type": "object",
+          "properties": {
+            "pattern": {
+              "type": "string"
+            },
+            "from": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pattern"
+          ]
+        },
+        "context": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "where": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "flags": {
+          "type": "string",
+          "pattern": "^[imsx]*$"
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "recipe": {
+          "type": "string",
+          "description": "use a recipe by name"
+        },
+        "interval": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9.]+[smhd]?$"
+            }
+          ]
+        },
+        "params": {
+          "type": "object",
+          "description": "recipe: declared parameters; named watch: their values"
+        },
+        "setup": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "as": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string",
+                "description": "server key: alias, slug or name (templates allowed)"
+              },
+              "tool": {
+                "type": "string"
+              },
+              "input": {
+                "type": "object",
+                "description": "tool input; strings may hold {{templates}}; empty values are left out"
+              },
+              "resource": {
+                "type": "object",
+                "properties": {
+                  "server": {
+                    "type": "string"
+                  },
+                  "uri": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "server",
+                  "uri"
+                ]
+              },
+              "profile": {
+                "type": "string",
+                "description": "a Claude Code profile name or folder"
+              },
+              "coalesce_ttl": {
+                "type": "number"
+              },
+              "paginate": {
+                "type": "object",
+                "properties": {
+                  "param": {
+                    "type": "string"
+                  },
+                  "cursor_path": {
+                    "type": "string"
+                  },
+                  "cursor_regex": {
+                    "type": "string"
+                  },
+                  "max_pages": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "param"
+                ]
+              },
+              "parser_cmd": {
+                "type": "string",
+                "description": "shell filter: raw answer on stdin, text for extract on stdout"
+              },
+              "extract": {
+                "$ref": "#/$defs/extract"
+              },
+              "many": {
+                "type": "boolean"
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "refresh_every": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "as"
+            ]
+          }
+        },
+        "poll": {
+          "type": "object",
+          "properties": {
+            "server": {
+              "type": "string",
+              "description": "server key: alias, slug or name (templates allowed)"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "input": {
+              "type": "object",
+              "description": "tool input; strings may hold {{templates}}; empty values are left out"
+            },
+            "resource": {
+              "type": "object",
+              "properties": {
+                "server": {
+                  "type": "string"
+                },
+                "uri": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "server",
+                "uri"
+              ]
+            },
+            "profile": {
+              "type": "string",
+              "description": "a Claude Code profile name or folder"
+            },
+            "coalesce_ttl": {
+              "type": "number"
+            },
+            "paginate": {
+              "type": "object",
+              "properties": {
+                "param": {
+                  "type": "string"
+                },
+                "cursor_path": {
+                  "type": "string"
+                },
+                "cursor_regex": {
+                  "type": "string"
+                },
+                "max_pages": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "param"
+              ]
+            },
+            "parser_cmd": {
+              "type": "string",
+              "description": "shell filter: raw answer on stdin, text for extract on stdout"
+            },
+            "foreach": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            },
+            "key": {
+              "type": "string"
+            },
+            "max": {
+              "type": "integer"
+            }
+          }
+        },
+        "server": {
+          "type": "string",
+          "description": "server key: alias, slug or name (templates allowed)"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "input": {
+          "type": "object",
+          "description": "tool input; strings may hold {{templates}}; empty values are left out"
+        },
+        "resource": {
+          "type": "object",
+          "properties": {
+            "server": {
+              "type": "string"
+            },
+            "uri": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "server",
+            "uri"
+          ]
+        },
+        "profile": {
+          "type": "string",
+          "description": "a Claude Code profile name or folder"
+        },
+        "coalesce_ttl": {
+          "type": "number"
+        },
+        "paginate": {
+          "type": "object",
+          "properties": {
+            "param": {
+              "type": "string"
+            },
+            "cursor_path": {
+              "type": "string"
+            },
+            "cursor_regex": {
+              "type": "string"
+            },
+            "max_pages": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "param"
+          ]
+        },
+        "parser_cmd": {
+          "type": "string",
+          "description": "shell filter: raw answer on stdin, text for extract on stdout"
+        },
+        "foreach": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "extract": {
+          "$ref": "#/$defs/extract"
+        },
+        "id": {
+          "type": "string"
+        },
+        "cursor": {
+          "type": "string"
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "floor": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "where": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "contains": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "regex": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "not_self": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "contains_field": {
+          "type": "string"
+        },
+        "edits": {
+          "type": "boolean"
+        },
+        "initial": {
+          "type": "boolean"
+        },
+        "fanout": {
+          "type": "object",
+          "properties": {
+            "server": {
+              "type": "string",
+              "description": "server key: alias, slug or name (templates allowed)"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "input": {
+              "type": "object",
+              "description": "tool input; strings may hold {{templates}}; empty values are left out"
+            },
+            "resource": {
+              "type": "object",
+              "properties": {
+                "server": {
+                  "type": "string"
+                },
+                "uri": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "server",
+                "uri"
+              ]
+            },
+            "profile": {
+              "type": "string",
+              "description": "a Claude Code profile name or folder"
+            },
+            "coalesce_ttl": {
+              "type": "number"
+            },
+            "paginate": {
+              "type": "object",
+              "properties": {
+                "param": {
+                  "type": "string"
+                },
+                "cursor_path": {
+                  "type": "string"
+                },
+                "cursor_regex": {
+                  "type": "string"
+                },
+                "max_pages": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "param"
+              ]
+            },
+            "parser_cmd": {
+              "type": "string",
+              "description": "shell filter: raw answer on stdin, text for extract on stdout"
+            },
+            "when": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            },
+            "trigger": {
+              "type": "string"
+            },
+            "extract": {
+              "$ref": "#/$defs/extract"
+            },
+            "id": {
+              "type": "string"
+            },
+            "cursor": {
+              "type": "string"
+            },
+            "fingerprint": {
+              "type": "string"
+            },
+            "emit": {
+              "type": "object"
+            },
+            "max": {
+              "type": "integer"
+            },
+            "prime": {
+              "type": "boolean"
+            }
+          }
+        },
+        "emit": {
+          "type": "object"
+        },
+        "seen_as": {
+          "type": "string"
+        }
+      }
+    },
+    "watch": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "recipe": {
+          "type": "string",
+          "description": "use a recipe by name"
+        },
+        "interval": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9.]+[smhd]?$"
+            }
+          ]
+        },
+        "params": {
+          "type": "object",
+          "description": "recipe: declared parameters; named watch: their values"
+        },
+        "setup": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "as": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string",
+                "description": "server key: alias, slug or name (templates allowed)"
+              },
+              "tool": {
+                "type": "string"
+              },
+              "input": {
+                "type": "object",
+                "description": "tool input; strings may hold {{templates}}; empty values are left out"
+              },
+              "resource": {
+                "type": "object",
+                "properties": {
+                  "server": {
+                    "type": "string"
+                  },
+                  "uri": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "server",
+                  "uri"
+                ]
+              },
+              "profile": {
+                "type": "string",
+                "description": "a Claude Code profile name or folder"
+              },
+              "coalesce_ttl": {
+                "type": "number"
+              },
+              "paginate": {
+                "type": "object",
+                "properties": {
+                  "param": {
+                    "type": "string"
+                  },
+                  "cursor_path": {
+                    "type": "string"
+                  },
+                  "cursor_regex": {
+                    "type": "string"
+                  },
+                  "max_pages": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "param"
+                ]
+              },
+              "parser_cmd": {
+                "type": "string",
+                "description": "shell filter: raw answer on stdin, text for extract on stdout"
+              },
+              "extract": {
+                "$ref": "#/$defs/extract"
+              },
+              "many": {
+                "type": "boolean"
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "refresh_every": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "as"
+            ]
+          }
+        },
+        "poll": {
+          "type": "object",
+          "properties": {
+            "server": {
+              "type": "string",
+              "description": "server key: alias, slug or name (templates allowed)"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "input": {
+              "type": "object",
+              "description": "tool input; strings may hold {{templates}}; empty values are left out"
+            },
+            "resource": {
+              "type": "object",
+              "properties": {
+                "server": {
+                  "type": "string"
+                },
+                "uri": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "server",
+                "uri"
+              ]
+            },
+            "profile": {
+              "type": "string",
+              "description": "a Claude Code profile name or folder"
+            },
+            "coalesce_ttl": {
+              "type": "number"
+            },
+            "paginate": {
+              "type": "object",
+              "properties": {
+                "param": {
+                  "type": "string"
+                },
+                "cursor_path": {
+                  "type": "string"
+                },
+                "cursor_regex": {
+                  "type": "string"
+                },
+                "max_pages": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "param"
+              ]
+            },
+            "parser_cmd": {
+              "type": "string",
+              "description": "shell filter: raw answer on stdin, text for extract on stdout"
+            },
+            "foreach": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            },
+            "key": {
+              "type": "string"
+            },
+            "max": {
+              "type": "integer"
+            }
+          }
+        },
+        "server": {
+          "type": "string",
+          "description": "server key: alias, slug or name (templates allowed)"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "input": {
+          "type": "object",
+          "description": "tool input; strings may hold {{templates}}; empty values are left out"
+        },
+        "resource": {
+          "type": "object",
+          "properties": {
+            "server": {
+              "type": "string"
+            },
+            "uri": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "server",
+            "uri"
+          ]
+        },
+        "profile": {
+          "type": "string",
+          "description": "a Claude Code profile name or folder"
+        },
+        "coalesce_ttl": {
+          "type": "number"
+        },
+        "paginate": {
+          "type": "object",
+          "properties": {
+            "param": {
+              "type": "string"
+            },
+            "cursor_path": {
+              "type": "string"
+            },
+            "cursor_regex": {
+              "type": "string"
+            },
+            "max_pages": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "param"
+          ]
+        },
+        "parser_cmd": {
+          "type": "string",
+          "description": "shell filter: raw answer on stdin, text for extract on stdout"
+        },
+        "foreach": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "extract": {
+          "$ref": "#/$defs/extract"
+        },
+        "id": {
+          "type": "string"
+        },
+        "cursor": {
+          "type": "string"
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "floor": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "where": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "contains": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "regex": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "not_self": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "contains_field": {
+          "type": "string"
+        },
+        "edits": {
+          "type": "boolean"
+        },
+        "initial": {
+          "type": "boolean"
+        },
+        "fanout": {
+          "type": "object",
+          "properties": {
+            "server": {
+              "type": "string",
+              "description": "server key: alias, slug or name (templates allowed)"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "input": {
+              "type": "object",
+              "description": "tool input; strings may hold {{templates}}; empty values are left out"
+            },
+            "resource": {
+              "type": "object",
+              "properties": {
+                "server": {
+                  "type": "string"
+                },
+                "uri": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "server",
+                "uri"
+              ]
+            },
+            "profile": {
+              "type": "string",
+              "description": "a Claude Code profile name or folder"
+            },
+            "coalesce_ttl": {
+              "type": "number"
+            },
+            "paginate": {
+              "type": "object",
+              "properties": {
+                "param": {
+                  "type": "string"
+                },
+                "cursor_path": {
+                  "type": "string"
+                },
+                "cursor_regex": {
+                  "type": "string"
+                },
+                "max_pages": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "param"
+              ]
+            },
+            "parser_cmd": {
+              "type": "string",
+              "description": "shell filter: raw answer on stdin, text for extract on stdout"
+            },
+            "when": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            },
+            "trigger": {
+              "type": "string"
+            },
+            "extract": {
+              "$ref": "#/$defs/extract"
+            },
+            "id": {
+              "type": "string"
+            },
+            "cursor": {
+              "type": "string"
+            },
+            "fingerprint": {
+              "type": "string"
+            },
+            "emit": {
+              "type": "object"
+            },
+            "max": {
+              "type": "integer"
+            },
+            "prime": {
+              "type": "boolean"
+            }
+          }
+        },
+        "emit": {
+          "type": "object"
+        },
+        "seen_as": {
+          "type": "string"
+        },
+        "follow": {
+          "type": "boolean"
+        },
+        "once": {
+          "type": "boolean"
+        },
+        "include_self": {
+          "type": "boolean"
+        },
+        "exit_nonzero_on_changes": {
+          "type": "boolean"
+        },
+        "timeout": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9.]+[smhd]?$"
+            }
+          ]
+        },
+        "cooldown": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9.]+[smhd]?$"
+            }
+          ]
+        },
+        "max_failures": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_text": {
+          "type": "integer"
+        },
+        "state": {
+          "type": "string"
+        },
+        "since": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "exec": {
+          "type": "string",
+          "description": "shell command; the batch JSON on stdin"
+        },
+        "webhook": {
+          "type": "string",
+          "format": "uri"
+        },
+        "webhook_secret": {
+          "type": "string",
+          "description": "HMAC-SHA256 key; use ${ENV_VAR}"
+        },
+        "sources": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/source"
+          },
+          "description": "several sources polled together"
+        }
+      }
+    }
+  }
+}

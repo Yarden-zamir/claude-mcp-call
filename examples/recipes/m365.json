@@ -1,0 +1,151 @@
+{
+  "description": "Microsoft 365 watches (Outlook mail and calendar, Teams) through the Microsoft 365 connector.",
+  "recipes": {
+    "m365-mail": {
+      "description": "new mail in a folder (default Inbox); unread=true keeps only unread mail",
+      "interval": 30,
+      "params": {
+        "folder": {
+          "default": "Inbox"
+        },
+        "days": {
+          "default": 2
+        },
+        "server": {
+          "default": "microsoft-365",
+          "description": "the Microsoft 365 server key (cmcp ls)"
+        },
+        "unread": {
+          "description": "true: only unread mail",
+          "where": "isRead = false"
+        }
+      },
+      "setup": [
+        {
+          "as": "me",
+          "server": "{{params.server}}",
+          "tool": "get_me",
+          "extract": {
+            "format": "json"
+          }
+        }
+      ],
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "outlook_email_search",
+        "input": {
+          "folderName": "{{params.folder}}",
+          "order": "newest",
+          "limit": 25,
+          "afterDateTime": "{{days_ago:params.days}}T00:00:00Z"
+        }
+      },
+      "extract": {
+        "format": "ndjson",
+        "fields": {
+          "text": "summary",
+          "author": "senderName",
+          "author_email": "sender"
+        }
+      },
+      "id": "{{id}}",
+      "fingerprint": "{{subject}}",
+      "not_self": [
+        "author_email != {{setup.me.mail}}"
+      ],
+      "emit": {
+        "kind": "mail",
+        "permalink": "{{webLink}}"
+      }
+    },
+    "m365-calendar": {
+      "description": "new or changed events in the next days",
+      "interval": 120,
+      "params": {
+        "days": {
+          "default": 1
+        },
+        "server": {
+          "default": "microsoft-365",
+          "description": "the Microsoft 365 server key (cmcp ls)"
+        }
+      },
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "outlook_calendar_search",
+        "input": {
+          "afterDateTime": "{{today}}T00:00:00",
+          "beforeDateTime": "{{days_ago:-2}}T00:00:00",
+          "order": "oldest",
+          "limit": 25
+        }
+      },
+      "extract": {
+        "format": "ndjson",
+        "fields": {
+          "text": "subject",
+          "author": "organizerName",
+          "start": "start.dateTime"
+        }
+      },
+      "id": "{{id}}",
+      "fingerprint": "{{subject}}|{{start.dateTime}}|{{end.dateTime}}|{{location}}",
+      "edits": true,
+      "emit": {
+        "kind": "calendar"
+      }
+    },
+    "m365-teams": {
+      "description": "new Teams chat and channel messages (query='*' for all, or words)",
+      "interval": 30,
+      "params": {
+        "query": {
+          "default": "*"
+        },
+        "days": {
+          "default": 1
+        },
+        "server": {
+          "default": "microsoft-365",
+          "description": "the Microsoft 365 server key (cmcp ls)"
+        }
+      },
+      "setup": [
+        {
+          "as": "me",
+          "server": "{{params.server}}",
+          "tool": "get_me",
+          "extract": {
+            "format": "json"
+          }
+        }
+      ],
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "chat_message_search",
+        "input": {
+          "query": "{{params.query}}",
+          "afterDateTime": "{{days_ago:params.days}}T00:00:00Z",
+          "limit": 25
+        }
+      },
+      "extract": {
+        "format": "ndjson",
+        "fields": {
+          "text": "summary",
+          "author": "from.displayName",
+          "author_email": "from.email"
+        }
+      },
+      "id": "{{id}}",
+      "fingerprint": "{{summary}}",
+      "not_self": [
+        "author_email != {{setup.me.mail}}"
+      ],
+      "emit": {
+        "kind": "teams",
+        "permalink": "{{webUrl}}"
+      }
+    }
+  }
+}

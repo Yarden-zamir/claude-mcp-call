@@ -1,0 +1,954 @@
+{
+  "description": "Slack watches through the Slack MCP server (pure data: cmcp has no Slack code). Every watch skips your own messages unless --include-self.",
+  "recipes": {
+    "slack-thread": {
+      "description": "new replies in one thread: url=<message link> (or channel=C.. ts=1234.5678)",
+      "interval": 5,
+      "params": {
+        "url": {
+          "regex": "https?://(?P<host>[^/]+)/archives/(?P<channel>[A-Z0-9]+)(?:/p(?P<ts_a>\\d{10})(?P<ts_b>\\d{6}))?(?:.*?thread_ts=(?P<thread_ts>[\\d.]+))?",
+          "description": "a message or reply link"
+        },
+        "channel": {
+          "description": "channel id, instead of url"
+        },
+        "ts": {
+          "description": "thread ts, instead of url"
+        },
+        "server": {
+          "default": "slack",
+          "description": "the Slack server key (cmcp ls)"
+        }
+      },
+      "setup": [
+        {
+          "as": "me",
+          "server": "{{params.server}}",
+          "tool": "slack_read_user_profile",
+          "input": {
+            "response_format": "detailed"
+          },
+          "extract": {
+            "format": "blocks",
+            "unwrap": [
+              "messages",
+              "results",
+              "result"
+            ],
+            "fields": {
+              "uid": "^User ID:\\s*(\\S+)",
+              "name": "^Real Name:\\s*(.*\\S)",
+              "timezone": "^Timezone:\\s*(\\S+)",
+              "channel_id": "^User ID:\\s*(\\S+)"
+            }
+          }
+        }
+      ],
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "slack_read_thread",
+        "input": {
+          "channel_id": "{{params.channel}}",
+          "message_ts": "{{params.thread_ts or params.ts or (params.ts_a + '.' + params.ts_b)}}",
+          "oldest": "{{cursor or floor}}",
+          "limit": 200
+        }
+      },
+      "extract": {
+        "format": "blocks",
+        "unwrap": [
+          "messages",
+          "results",
+          "result"
+        ],
+        "split": "\\n(?==== THREAD PARENT|--- Reply )",
+        "context": {
+          "channel_id": "^Channel:.*?\\((?:ID:\\s*)?([CDG][A-Z0-9]+)\\)",
+          "channel": "^Channel:\\s*(.+?)\\s*\\((?:ID:\\s*)?[CDG][A-Z0-9]+\\)"
+        },
+        "fields": {
+          "is_parent": {
+            "regex": "^(=== THREAD PARENT)",
+            "type": "bool"
+          },
+          "ts": "^Message TS:\\s*([\\d.]+)",
+          "author": "^From:\\s*([^<(\\n]+?)\\s*(?:<[^>\\n]*>\\s*)?\\((?:ID:\\s*)?[UWB][A-Z0-9]+\\)",
+          "author_id": "^From:.*\\((?:ID:\\s*)?([UWB][A-Z0-9]+)\\)\\s*$",
+          "time": "^Time:\\s*(.+)$",
+          "text": {
+            "regex": "^Message TS:[^\\n]*\\n((?:>.*(?:\\n|$))*)",
+            "sub": [
+              [
+                "^> (?:Thread|Reactions): .*$\\n?",
+                ""
+              ],
+              [
+                "^> ?",
+                ""
+              ]
+            ]
+          }
+        },
+        "where": [
+          "!is_parent"
+        ]
+      },
+      "id": "{{ts}}",
+      "cursor": "{{ts}}",
+      "floor": "{{epoch}}",
+      "fingerprint": "{{text}}",
+      "not_self": [
+        "author_id != {{setup.me.uid}}"
+      ],
+      "emit": {
+        "kind": "thread",
+        "channel_id": "{{channel_id or params.channel}}",
+        "thread_ts": "{{params.thread_ts or params.ts or (params.ts_a + '.' + params.ts_b)}}",
+        "permalink": "https://{{params.host or 'slack.com'}}/archives/{{channel_id or params.channel}}/p{{ts | nodot}}?thread_ts={{params.thread_ts or params.ts or (params.ts_a + '.' + params.ts_b)}}&cid={{channel_id or params.channel}}"
+      }
+    },
+    "slack-reactions": {
+      "description": "new reactions on one message: url=<message link> [emoji=white_check_mark,eyes]",
+      "interval": 5,
+      "params": {
+        "url": {
+          "regex": "https?://(?P<host>[^/]+)/archives/(?P<channel>[A-Z0-9]+)(?:/p(?P<ts_a>\\d{10})(?P<ts_b>\\d{6}))?(?:.*?thread_ts=(?P<thread_ts>[\\d.]+))?",
+          "description": "the message link"
+        },
+        "channel": {
+          "description": "channel id, instead of url"
+        },
+        "ts": {
+          "description": "message ts, instead of url"
+        },
+        "emoji": {
+          "description": "only these reactions (comma-separated names)",
+          "where": "emoji in {{params.emoji}}"
+        },
+        "server": {
+          "default": "slack",
+          "description": "the Slack server key (cmcp ls)"
+        }
+      },
+      "setup": [
+        {
+          "as": "me",
+          "server": "{{params.server}}",
+          "tool": "slack_read_user_profile",
+          "input": {
+            "response_format": "detailed"
+          },
+          "extract": {
+            "format": "blocks",
+            "unwrap": [
+              "messages",
+              "results",
+              "result"
+            ],
+            "fields": {
+              "uid": "^User ID:\\s*(\\S+)",
+              "name": "^Real Name:\\s*(.*\\S)",
+              "timezone": "^Timezone:\\s*(\\S+)",
+              "channel_id": "^User ID:\\s*(\\S+)"
+            }
+          }
+        }
+      ],
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "slack_get_reactions",
+        "input": {
+          "channel_id": "{{params.channel}}",
+          "message_ts": "{{params.ts or (params.ts_a + '.' + params.ts_b)}}"
+        }
+      },
+      "extract": {
+        "format": "blocks",
+        "unwrap": [
+          "messages",
+          "results",
+          "result"
+        ],
+        "split": "\\n",
+        "pattern": "^:(?P<emoji>[^:\\s]+):\\s*\\S+\\s*\\d+\\s*\\S+\\s*(?P<users>.+)$",
+        "each": {
+          "from": "users",
+          "pattern": "(?P<user>[^,()]+?)\\s*\\((?:ID:\\s*)?(?P<user_id>[UWB][A-Z0-9]+)\\)"
+        }
+      },
+      "id": "{{emoji}}|{{user_id}}",
+      "not_self": [
+        "user_id != {{setup.me.uid}}"
+      ],
+      "emit": {
+        "kind": "reaction",
+        "author": "{{user}}",
+        "author_id": "{{user_id}}",
+        "channel_id": "{{params.channel}}",
+        "ts": "{{params.ts or (params.ts_a + '.' + params.ts_b)}}",
+        "permalink": "https://{{params.host or 'slack.com'}}/archives/{{params.channel}}/p{{(params.ts or (params.ts_a + '.' + params.ts_b)) | nodot}}"
+      }
+    },
+    "slack-channel": {
+      "description": "new messages in a channel, and new replies inside its threads: channel=C123 (or url=<channel link>)",
+      "interval": 5,
+      "params": {
+        "url": {
+          "regex": "https?://(?P<host>[^/]+)/archives/(?P<channel>[A-Z0-9]+)(?:/p(?P<ts_a>\\d{10})(?P<ts_b>\\d{6}))?(?:.*?thread_ts=(?P<thread_ts>[\\d.]+))?",
+          "description": "a channel or message link"
+        },
+        "channel": {
+          "description": "channel id"
+        },
+        "server": {
+          "default": "slack",
+          "description": "the Slack server key (cmcp ls)"
+        }
+      },
+      "setup": [
+        {
+          "as": "me",
+          "server": "{{params.server}}",
+          "tool": "slack_read_user_profile",
+          "input": {
+            "response_format": "detailed"
+          },
+          "extract": {
+            "format": "blocks",
+            "unwrap": [
+              "messages",
+              "results",
+              "result"
+            ],
+            "fields": {
+              "uid": "^User ID:\\s*(\\S+)",
+              "name": "^Real Name:\\s*(.*\\S)",
+              "timezone": "^Timezone:\\s*(\\S+)",
+              "channel_id": "^User ID:\\s*(\\S+)"
+            }
+          }
+        }
+      ],
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "slack_read_channel",
+        "input": {
+          "channel_id": "{{params.channel}}",
+          "limit": 50
+        }
+      },
+      "extract": {
+        "format": "blocks",
+        "unwrap": [
+          "messages",
+          "results",
+          "result"
+        ],
+        "split": "\\n(?==== Message from )",
+        "context": {
+          "channel_id": "^Channel:.*?\\((?:ID:\\s*)?([CDG][A-Z0-9]+)\\)",
+          "channel": "^Channel:\\s*(.+?)\\s*\\((?:ID:\\s*)?[CDG][A-Z0-9]+\\)"
+        },
+        "fields": {
+          "ts": "^Message TS:\\s*([\\d.]+)",
+          "author": "^=== Message from ([^<(\\n]+?)\\s*(?:<[^>\\n]*>\\s*)?\\((?:ID:\\s*)?[UWB][A-Z0-9]+\\)",
+          "author_id": "^=== Message from .*?\\((?:ID:\\s*)?([UWB][A-Z0-9]+)\\) at ",
+          "time": "^=== Message from .* at (.+?) ===",
+          "text": {
+            "regex": "^Message TS:[^\\n]*\\n((?:>.*(?:\\n|$))*)",
+            "sub": [
+              [
+                "^> (?:Thread|Reactions): .*$\\n?",
+                ""
+              ],
+              [
+                "^> ?",
+                ""
+              ]
+            ]
+          },
+          "reply_count": {
+            "regex": "^> Thread: (\\d+) repl",
+            "type": "int",
+            "default": 0
+          },
+          "latest_reply": "^> Thread: .*\\(latest: ([^)]*)\\)"
+        }
+      },
+      "id": "{{ts}}",
+      "cursor": "{{ts}}",
+      "floor": "{{epoch}}",
+      "fingerprint": "{{text}}",
+      "not_self": [
+        "author_id != {{setup.me.uid}}"
+      ],
+      "fanout": {
+        "when": [
+          "reply_count > 0"
+        ],
+        "trigger": "{{reply_count}}|{{latest_reply}}",
+        "max": 15,
+        "server": "{{params.server}}",
+        "tool": "slack_read_thread",
+        "input": {
+          "channel_id": "{{params.channel}}",
+          "message_ts": "{{parent.ts}}",
+          "oldest": "{{cursor or floor}}",
+          "limit": 200
+        },
+        "extract": {
+          "format": "blocks",
+          "unwrap": [
+            "messages",
+            "results",
+            "result"
+          ],
+          "split": "\\n(?==== THREAD PARENT|--- Reply )",
+          "context": {
+            "channel_id": "^Channel:.*?\\((?:ID:\\s*)?([CDG][A-Z0-9]+)\\)",
+            "channel": "^Channel:\\s*(.+?)\\s*\\((?:ID:\\s*)?[CDG][A-Z0-9]+\\)"
+          },
+          "fields": {
+            "is_parent": {
+              "regex": "^(=== THREAD PARENT)",
+              "type": "bool"
+            },
+            "ts": "^Message TS:\\s*([\\d.]+)",
+            "author": "^From:\\s*([^<(\\n]+?)\\s*(?:<[^>\\n]*>\\s*)?\\((?:ID:\\s*)?[UWB][A-Z0-9]+\\)",
+            "author_id": "^From:.*\\((?:ID:\\s*)?([UWB][A-Z0-9]+)\\)\\s*$",
+            "time": "^Time:\\s*(.+)$",
+            "text": {
+              "regex": "^Message TS:[^\\n]*\\n((?:>.*(?:\\n|$))*)",
+              "sub": [
+                [
+                  "^> (?:Thread|Reactions): .*$\\n?",
+                  ""
+                ],
+                [
+                  "^> ?",
+                  ""
+                ]
+              ]
+            }
+          },
+          "where": [
+            "!is_parent"
+          ]
+        },
+        "emit": {
+          "thread_ts": "{{parent.ts}}"
+        }
+      },
+      "emit": {
+        "kind": "channel",
+        "channel_id": "{{channel_id or params.channel}}",
+        "thread_ts": "",
+        "permalink": "https://{{params.host or 'slack.com'}}/archives/{{channel_id or params.channel}}/p{{ts | nodot}}"
+      }
+    },
+    "slack-dms": {
+      "description": "new direct messages and group DMs, read directly from your active DMs (fast; no search lag)",
+      "interval": 10,
+      "params": {
+        "days": {
+          "default": 7,
+          "description": "a DM is active when it had a message in this many days"
+        },
+        "server": {
+          "default": "slack",
+          "description": "the Slack server key (cmcp ls)"
+        },
+        "host": {
+          "description": "workspace host for links (default: learned from search)"
+        }
+      },
+      "setup": [
+        {
+          "as": "me",
+          "server": "{{params.server}}",
+          "tool": "slack_read_user_profile",
+          "input": {
+            "response_format": "detailed"
+          },
+          "extract": {
+            "format": "blocks",
+            "unwrap": [
+              "messages",
+              "results",
+              "result"
+            ],
+            "fields": {
+              "uid": "^User ID:\\s*(\\S+)",
+              "name": "^Real Name:\\s*(.*\\S)",
+              "timezone": "^Timezone:\\s*(\\S+)",
+              "channel_id": "^User ID:\\s*(\\S+)"
+            }
+          }
+        },
+        {
+          "as": "dms",
+          "many": true,
+          "required": false,
+          "refresh_every": 120,
+          "server": "{{params.server}}",
+          "tool": "slack_search_public_and_private",
+          "input": {
+            "sort": "timestamp",
+            "sort_dir": "desc",
+            "limit": 20,
+            "include_context": false,
+            "response_format": "detailed",
+            "natural_language_query": "",
+            "channel_types": "im,mpim",
+            "filters": "after:{{days_ago:params.days}}"
+          },
+          "paginate": {
+            "param": "cursor",
+            "cursor_regex": "cursor:? `([^`]+)`",
+            "max_pages": 2
+          },
+          "extract": {
+            "format": "blocks",
+            "unwrap": [
+              "messages",
+              "results",
+              "result"
+            ],
+            "split": "\\n(?=### Result )",
+            "fields": {
+              "channel_id": "^Channel:.*\\(ID:\\s*([CDG][A-Z0-9]+)\\)",
+              "channel": "^Channel:\\s*(.+?)\\s*\\(ID:",
+              "author": "^From:\\s*([^<(\\n]+?)\\s*(?:<[^>\\n]*>\\s*)?\\((?:ID:\\s*)?[UWB][A-Z0-9]+\\)",
+              "author_id": "^From:.*\\((?:ID:\\s*)?([UWB][A-Z0-9]+)\\)\\s*$",
+              "time": "^Time:\\s*(.+)$",
+              "ts": "^Message_ts:\\s*([\\d.]+)",
+              "permalink": "^Permalink:\\s*\\[[^\\]]*\\]\\(([^)]+)\\)",
+              "host": "^Permalink:\\s*\\[[^\\]]*\\]\\(https?://([^/]+)/",
+              "thread_ts": {
+                "from": "permalink",
+                "regex": "thread_ts=([\\d.]+)"
+              },
+              "text": {
+                "regex": "^Text:[^\\n]*\\n((?:>.*(?:\\n|$))*)",
+                "sub": [
+                  [
+                    "^> ?",
+                    ""
+                  ]
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "slack_read_channel",
+        "foreach": [
+          "setup.me",
+          "setup.dms"
+        ],
+        "key": "{{item.channel_id}}",
+        "max": 8,
+        "input": {
+          "channel_id": "{{item.channel_id}}",
+          "oldest": "{{cursor or floor}}",
+          "limit": 20
+        }
+      },
+      "extract": {
+        "format": "blocks",
+        "unwrap": [
+          "messages",
+          "results",
+          "result"
+        ],
+        "split": "\\n(?==== Message from )",
+        "context": {
+          "channel_id": "^Channel:.*?\\((?:ID:\\s*)?([CDG][A-Z0-9]+)\\)",
+          "channel": "^Channel:\\s*(.+?)\\s*\\((?:ID:\\s*)?[CDG][A-Z0-9]+\\)"
+        },
+        "fields": {
+          "ts": "^Message TS:\\s*([\\d.]+)",
+          "author": "^=== Message from ([^<(\\n]+?)\\s*(?:<[^>\\n]*>\\s*)?\\((?:ID:\\s*)?[UWB][A-Z0-9]+\\)",
+          "author_id": "^=== Message from .*?\\((?:ID:\\s*)?([UWB][A-Z0-9]+)\\) at ",
+          "time": "^=== Message from .* at (.+?) ===",
+          "text": {
+            "regex": "^Message TS:[^\\n]*\\n((?:>.*(?:\\n|$))*)",
+            "sub": [
+              [
+                "^> (?:Thread|Reactions): .*$\\n?",
+                ""
+              ],
+              [
+                "^> ?",
+                ""
+              ]
+            ]
+          },
+          "reply_count": {
+            "regex": "^> Thread: (\\d+) repl",
+            "type": "int",
+            "default": 0
+          },
+          "latest_reply": "^> Thread: .*\\(latest: ([^)]*)\\)"
+        }
+      },
+      "id": "{{channel_id}}:{{ts}}",
+      "cursor": "{{ts}}",
+      "floor": "{{epoch}}",
+      "fingerprint": "{{text}}",
+      "not_self": [
+        "author_id != {{setup.me.uid}}"
+      ],
+      "emit": {
+        "kind": "dms",
+        "permalink": "https://{{params.host or setup.dms.0.host or 'slack.com'}}/archives/{{channel_id}}/p{{ts | nodot}}"
+      }
+    },
+    "slack-dms-search": {
+      "description": "new DMs and group DMs through Slack search (every DM, including replies in DM threads; search lags 10-30 s)",
+      "interval": 15,
+      "params": {
+        "days": {
+          "default": 2
+        },
+        "server": {
+          "default": "slack",
+          "description": "the Slack server key (cmcp ls)"
+        }
+      },
+      "setup": [
+        {
+          "as": "me",
+          "server": "{{params.server}}",
+          "tool": "slack_read_user_profile",
+          "input": {
+            "response_format": "detailed"
+          },
+          "extract": {
+            "format": "blocks",
+            "unwrap": [
+              "messages",
+              "results",
+              "result"
+            ],
+            "fields": {
+              "uid": "^User ID:\\s*(\\S+)",
+              "name": "^Real Name:\\s*(.*\\S)",
+              "timezone": "^Timezone:\\s*(\\S+)",
+              "channel_id": "^User ID:\\s*(\\S+)"
+            }
+          }
+        }
+      ],
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "slack_search_public_and_private",
+        "input": {
+          "sort": "timestamp",
+          "sort_dir": "desc",
+          "limit": 20,
+          "include_context": false,
+          "response_format": "detailed",
+          "natural_language_query": "",
+          "channel_types": "im,mpim",
+          "filters": "after:{{days_ago:params.days}}"
+        }
+      },
+      "extract": {
+        "format": "blocks",
+        "unwrap": [
+          "messages",
+          "results",
+          "result"
+        ],
+        "split": "\\n(?=### Result )",
+        "fields": {
+          "channel_id": "^Channel:.*\\(ID:\\s*([CDG][A-Z0-9]+)\\)",
+          "channel": "^Channel:\\s*(.+?)\\s*\\(ID:",
+          "author": "^From:\\s*([^<(\\n]+?)\\s*(?:<[^>\\n]*>\\s*)?\\((?:ID:\\s*)?[UWB][A-Z0-9]+\\)",
+          "author_id": "^From:.*\\((?:ID:\\s*)?([UWB][A-Z0-9]+)\\)\\s*$",
+          "time": "^Time:\\s*(.+)$",
+          "ts": "^Message_ts:\\s*([\\d.]+)",
+          "permalink": "^Permalink:\\s*\\[[^\\]]*\\]\\(([^)]+)\\)",
+          "host": "^Permalink:\\s*\\[[^\\]]*\\]\\(https?://([^/]+)/",
+          "thread_ts": {
+            "from": "permalink",
+            "regex": "thread_ts=([\\d.]+)"
+          },
+          "text": {
+            "regex": "^Text:[^\\n]*\\n((?:>.*(?:\\n|$))*)",
+            "sub": [
+              [
+                "^> ?",
+                ""
+              ]
+            ]
+          }
+        }
+      },
+      "id": "{{channel_id}}:{{ts}}",
+      "cursor": "{{ts}}",
+      "floor": "{{epoch}}",
+      "fingerprint": "{{text}}",
+      "not_self": [
+        "author_id != {{setup.me.uid}}"
+      ],
+      "emit": {
+        "kind": "dms"
+      }
+    },
+    "slack-mentions": {
+      "description": "new messages that @-mention you (Slack search; lags 10-30 s)",
+      "interval": 15,
+      "params": {
+        "days": {
+          "default": 2
+        },
+        "server": {
+          "default": "slack",
+          "description": "the Slack server key (cmcp ls)"
+        }
+      },
+      "setup": [
+        {
+          "as": "me",
+          "server": "{{params.server}}",
+          "tool": "slack_read_user_profile",
+          "input": {
+            "response_format": "detailed"
+          },
+          "extract": {
+            "format": "blocks",
+            "unwrap": [
+              "messages",
+              "results",
+              "result"
+            ],
+            "fields": {
+              "uid": "^User ID:\\s*(\\S+)",
+              "name": "^Real Name:\\s*(.*\\S)",
+              "timezone": "^Timezone:\\s*(\\S+)",
+              "channel_id": "^User ID:\\s*(\\S+)"
+            }
+          }
+        }
+      ],
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "slack_search_public_and_private",
+        "input": {
+          "sort": "timestamp",
+          "sort_dir": "desc",
+          "limit": 20,
+          "include_context": false,
+          "response_format": "detailed",
+          "natural_language_query": "",
+          "keywords": [
+            "<@{{setup.me.uid}}>"
+          ],
+          "filters": "after:{{days_ago:params.days}}"
+        }
+      },
+      "extract": {
+        "format": "blocks",
+        "unwrap": [
+          "messages",
+          "results",
+          "result"
+        ],
+        "split": "\\n(?=### Result )",
+        "fields": {
+          "channel_id": "^Channel:.*\\(ID:\\s*([CDG][A-Z0-9]+)\\)",
+          "channel": "^Channel:\\s*(.+?)\\s*\\(ID:",
+          "author": "^From:\\s*([^<(\\n]+?)\\s*(?:<[^>\\n]*>\\s*)?\\((?:ID:\\s*)?[UWB][A-Z0-9]+\\)",
+          "author_id": "^From:.*\\((?:ID:\\s*)?([UWB][A-Z0-9]+)\\)\\s*$",
+          "time": "^Time:\\s*(.+)$",
+          "ts": "^Message_ts:\\s*([\\d.]+)",
+          "permalink": "^Permalink:\\s*\\[[^\\]]*\\]\\(([^)]+)\\)",
+          "host": "^Permalink:\\s*\\[[^\\]]*\\]\\(https?://([^/]+)/",
+          "thread_ts": {
+            "from": "permalink",
+            "regex": "thread_ts=([\\d.]+)"
+          },
+          "text": {
+            "regex": "^Text:[^\\n]*\\n((?:>.*(?:\\n|$))*)",
+            "sub": [
+              [
+                "^> ?",
+                ""
+              ]
+            ]
+          }
+        }
+      },
+      "id": "{{channel_id}}:{{ts}}",
+      "cursor": "{{ts}}",
+      "floor": "{{epoch}}",
+      "fingerprint": "{{text}}",
+      "not_self": [
+        "author_id != {{setup.me.uid}}"
+      ],
+      "emit": {
+        "kind": "mentions"
+      }
+    },
+    "slack-my-threads": {
+      "description": "new replies in threads you posted in during the last days (read directly, newest 15 threads)",
+      "interval": 15,
+      "params": {
+        "days": {
+          "default": 3
+        },
+        "server": {
+          "default": "slack",
+          "description": "the Slack server key (cmcp ls)"
+        }
+      },
+      "setup": [
+        {
+          "as": "me",
+          "server": "{{params.server}}",
+          "tool": "slack_read_user_profile",
+          "input": {
+            "response_format": "detailed"
+          },
+          "extract": {
+            "format": "blocks",
+            "unwrap": [
+              "messages",
+              "results",
+              "result"
+            ],
+            "fields": {
+              "uid": "^User ID:\\s*(\\S+)",
+              "name": "^Real Name:\\s*(.*\\S)",
+              "timezone": "^Timezone:\\s*(\\S+)",
+              "channel_id": "^User ID:\\s*(\\S+)"
+            }
+          }
+        },
+        {
+          "as": "mine",
+          "many": true,
+          "required": false,
+          "refresh_every": 600,
+          "server": "{{params.server}}",
+          "tool": "slack_search_public_and_private",
+          "input": {
+            "sort": "timestamp",
+            "sort_dir": "desc",
+            "limit": 20,
+            "include_context": false,
+            "response_format": "detailed",
+            "natural_language_query": "",
+            "filters": "from:<@{{setup.me.uid}}> after:{{days_ago:params.days}}"
+          },
+          "paginate": {
+            "param": "cursor",
+            "cursor_regex": "cursor:? `([^`]+)`",
+            "max_pages": 2
+          },
+          "extract": {
+            "format": "blocks",
+            "unwrap": [
+              "messages",
+              "results",
+              "result"
+            ],
+            "split": "\\n(?=### Result )",
+            "fields": {
+              "channel_id": "^Channel:.*\\(ID:\\s*([CDG][A-Z0-9]+)\\)",
+              "channel": "^Channel:\\s*(.+?)\\s*\\(ID:",
+              "author": "^From:\\s*([^<(\\n]+?)\\s*(?:<[^>\\n]*>\\s*)?\\((?:ID:\\s*)?[UWB][A-Z0-9]+\\)",
+              "author_id": "^From:.*\\((?:ID:\\s*)?([UWB][A-Z0-9]+)\\)\\s*$",
+              "time": "^Time:\\s*(.+)$",
+              "ts": "^Message_ts:\\s*([\\d.]+)",
+              "permalink": "^Permalink:\\s*\\[[^\\]]*\\]\\(([^)]+)\\)",
+              "host": "^Permalink:\\s*\\[[^\\]]*\\]\\(https?://([^/]+)/",
+              "thread_ts": {
+                "from": "permalink",
+                "regex": "thread_ts=([\\d.]+)"
+              },
+              "text": {
+                "regex": "^Text:[^\\n]*\\n((?:>.*(?:\\n|$))*)",
+                "sub": [
+                  [
+                    "^> ?",
+                    ""
+                  ]
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "slack_read_thread",
+        "foreach": "setup.mine",
+        "key": "{{item.channel_id}}:{{item.thread_ts or item.ts}}",
+        "max": 15,
+        "input": {
+          "channel_id": "{{item.channel_id}}",
+          "message_ts": "{{item.thread_ts or item.ts}}",
+          "oldest": "{{cursor or floor}}",
+          "limit": 200
+        }
+      },
+      "extract": {
+        "format": "blocks",
+        "unwrap": [
+          "messages",
+          "results",
+          "result"
+        ],
+        "split": "\\n(?==== THREAD PARENT|--- Reply )",
+        "context": {
+          "channel_id": "^Channel:.*?\\((?:ID:\\s*)?([CDG][A-Z0-9]+)\\)",
+          "channel": "^Channel:\\s*(.+?)\\s*\\((?:ID:\\s*)?[CDG][A-Z0-9]+\\)"
+        },
+        "fields": {
+          "is_parent": {
+            "regex": "^(=== THREAD PARENT)",
+            "type": "bool"
+          },
+          "ts": "^Message TS:\\s*([\\d.]+)",
+          "author": "^From:\\s*([^<(\\n]+?)\\s*(?:<[^>\\n]*>\\s*)?\\((?:ID:\\s*)?[UWB][A-Z0-9]+\\)",
+          "author_id": "^From:.*\\((?:ID:\\s*)?([UWB][A-Z0-9]+)\\)\\s*$",
+          "time": "^Time:\\s*(.+)$",
+          "text": {
+            "regex": "^Message TS:[^\\n]*\\n((?:>.*(?:\\n|$))*)",
+            "sub": [
+              [
+                "^> (?:Thread|Reactions): .*$\\n?",
+                ""
+              ],
+              [
+                "^> ?",
+                ""
+              ]
+            ]
+          }
+        },
+        "where": [
+          "!is_parent"
+        ]
+      },
+      "id": "{{channel_id}}:{{ts}}",
+      "cursor": "{{ts}}",
+      "floor": "{{epoch}}",
+      "fingerprint": "{{text}}",
+      "not_self": [
+        "author_id != {{setup.me.uid}}"
+      ],
+      "emit": {
+        "kind": "my_threads",
+        "thread_ts": "{{item.thread_ts or item.ts}}",
+        "permalink": "https://{{item.host or 'slack.com'}}/archives/{{channel_id}}/p{{ts | nodot}}?thread_ts={{item.thread_ts or item.ts}}&cid={{channel_id}}"
+      }
+    },
+    "slack-search": {
+      "description": "new messages that match a Slack search: query='deploy failed' [filters='in:<#C123>']",
+      "interval": 20,
+      "params": {
+        "query": {
+          "required": true,
+          "description": "words that must appear"
+        },
+        "filters": {
+          "default": "",
+          "description": "extra Slack search modifiers"
+        },
+        "days": {
+          "default": 2
+        },
+        "server": {
+          "default": "slack",
+          "description": "the Slack server key (cmcp ls)"
+        }
+      },
+      "setup": [
+        {
+          "as": "me",
+          "server": "{{params.server}}",
+          "tool": "slack_read_user_profile",
+          "input": {
+            "response_format": "detailed"
+          },
+          "extract": {
+            "format": "blocks",
+            "unwrap": [
+              "messages",
+              "results",
+              "result"
+            ],
+            "fields": {
+              "uid": "^User ID:\\s*(\\S+)",
+              "name": "^Real Name:\\s*(.*\\S)",
+              "timezone": "^Timezone:\\s*(\\S+)",
+              "channel_id": "^User ID:\\s*(\\S+)"
+            }
+          }
+        }
+      ],
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "slack_search_public_and_private",
+        "input": {
+          "sort": "timestamp",
+          "sort_dir": "desc",
+          "limit": 20,
+          "include_context": false,
+          "response_format": "detailed",
+          "natural_language_query": "",
+          "keywords": "{{params.query | split:' '}}",
+          "filters": "after:{{days_ago:params.days}} {{params.filters}}"
+        }
+      },
+      "extract": {
+        "format": "blocks",
+        "unwrap": [
+          "messages",
+          "results",
+          "result"
+        ],
+        "split": "\\n(?=### Result )",
+        "fields": {
+          "channel_id": "^Channel:.*\\(ID:\\s*([CDG][A-Z0-9]+)\\)",
+          "channel": "^Channel:\\s*(.+?)\\s*\\(ID:",
+          "author": "^From:\\s*([^<(\\n]+?)\\s*(?:<[^>\\n]*>\\s*)?\\((?:ID:\\s*)?[UWB][A-Z0-9]+\\)",
+          "author_id": "^From:.*\\((?:ID:\\s*)?([UWB][A-Z0-9]+)\\)\\s*$",
+          "time": "^Time:\\s*(.+)$",
+          "ts": "^Message_ts:\\s*([\\d.]+)",
+          "permalink": "^Permalink:\\s*\\[[^\\]]*\\]\\(([^)]+)\\)",
+          "host": "^Permalink:\\s*\\[[^\\]]*\\]\\(https?://([^/]+)/",
+          "thread_ts": {
+            "from": "permalink",
+            "regex": "thread_ts=([\\d.]+)"
+          },
+          "text": {
+            "regex": "^Text:[^\\n]*\\n((?:>.*(?:\\n|$))*)",
+            "sub": [
+              [
+                "^> ?",
+                ""
+              ]
+            ]
+          }
+        }
+      },
+      "id": "{{channel_id}}:{{ts}}",
+      "cursor": "{{ts}}",
+      "floor": "{{epoch}}",
+      "fingerprint": "{{text}}",
+      "not_self": [
+        "author_id != {{setup.me.uid}}"
+      ],
+      "emit": {
+        "kind": "search"
+      }
+    }
+  }
+}

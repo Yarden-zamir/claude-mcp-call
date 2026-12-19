@@ -9,6 +9,7 @@
     cmcp resources [server] / resource <server> <uri>
     cmcp batch < calls.jsonl                    parallel calls, JSONL in and out
     cmcp mcp [--only a,b] [--http 127.0.0.1:PORT]
+    cmcp watch @recipe [k=v] | <name> | <server> <tool> [args]   wait for new records (--follow, --once)
     cmcp emit-pyi <server> / daemon status|stop|restart|refresh / doctor / --verify
 
 Commands are registered with `command(...)`, so another module (`watch`) plugs in the same way. Global options
@@ -45,6 +46,22 @@ from .registry import RegistryError, ServerEntry
 from .schema import coerce, describe_type, param_order, properties, required
 from .stubs import emit_pyi
 from .verify import VerifyFailed, verify
+from .watch import (
+    EXIT_FAILED as WATCH_FAILED,
+)
+from .watch import (
+    EXIT_USAGE as WATCH_USAGE,
+)
+from .watch import (
+    Filters,
+    WatchError,
+    WatchSpecError,
+    build_watch,
+    list_recipes,
+)
+from .watch import (
+    run as run_watch,
+)
 
 __all__ = ["COMMANDS", "Command", "Context", "UsageError", "command", "main", "parse_tool_args"]
 
@@ -906,6 +923,191 @@ def cmd_doctor(ctx: Context, ns: argparse.Namespace) -> int:
             ctx.print("\n".join(_table([[e.slug, e.status, e.profile.name, str(len(e.tools)), e.name] for e in entries],
                                        ["SERVER", "STATUS", "PROFILE", "TOOLS", "NAME"])))
     return EXIT_OK if all(c["ok"] for c in checks if c["fatal"]) else EXIT_FAIL
+
+
+# --- watch ------------------------------------------------------------------------------------------------------
+
+WATCH_EPILOG = """\\
+forms:
+  cmcp watch @RECIPE [param=value ...]          a recipe (~/.config/claude-mcp-call/recipes, $CMCP_RECIPES_PATH, examples)
+  cmcp watch --recipe FILE [@name] [param=value]
+  cmcp watch NAME [param=value ...]             a named watch from config.json ("watches")
+  cmcp watch SERVER TOOL [key=value ...]        any tool, ad hoc (input typed by its schema)
+  cmcp watch --resource SERVER URI              an MCP resource
+  cmcp watch --list                             recipes and named watches
+
+modes: wait (default: the first batch as a JSON array, exit 0; --timeout exits 3), --follow (one NDJSON batch per
+line, state in $XDG_STATE_HOME/claude-mcp-call/watches/NAME.json), --once (one poll against --state; prints [] when
+nothing changed; --exit-nonzero-on-changes exits 5 on changes). A source failing --max-failures times in a row exits 1.
+
+examples (recipes: cmcp watch --list; the repository ships examples/recipes):
+  cmcp watch @chat-thread url=https://chat.example.com/archives/C123/p1796220616163369 --timeout 2h
+  cmcp watch @chat-channel channel=C123 --contains outage --follow --exec 'notify-send "$(cat)"'
+  cmcp watch tracker search_issues query='assignee = me' --items data.issues --id key --fp fields.updated --edits
+  cmcp watch docs --resource file:///status.md --format text --contains done
+  cmcp watch radar --once --exit-nonzero-on-changes
+"""
+
+
+def _watch_args(p: argparse.ArgumentParser) -> None:
+    p.formatter_class = argparse.RawDescriptionHelpFormatter
+    p.epilog = WATCH_EPILOG
+    p.add_argument("target", nargs="*", help="@recipe | NAME | SERVER TOOL, then key=value parameters or tool input")
+    p.add_argument("--recipe", metavar="FILE", help="a recipe file (pick one of several with @name)")
+    p.add_argument("--resource", action="store_true", help="SERVER URI: watch an MCP resource")
+    p.add_argument("--list", action="store_true", help="list recipes and named watches")
+    r = p.add_argument_group("records (ad-hoc watches; recipes declare their own)")
+    r.add_argument("--format", choices=["auto", "json", "ndjson", "blocks", "text"], help="answer format (default: auto)")
+    r.add_argument("--items", metavar="PATH", help="dotted path to the array of records (json)")
+    r.add_argument("--unwrap", metavar="PATH", action="append", default=[], help="JSON path whose string is the real text")
+    r.add_argument("--split", metavar="REGEX", help="blocks: regex between records")
+    r.add_argument("--pattern", metavar="REGEX", help="blocks: regex with named groups per record")
+    r.add_argument("--field", action="append", default=[], metavar="NAME=PATH|REGEX", help="add a field (repeatable)")
+    r.add_argument("--id", metavar="FIELD|TEMPLATE", help="record identity (default: its `id`, else the whole record)")
+    r.add_argument("--fp", "--fingerprint", dest="fp", metavar="FIELDS|TEMPLATE",
+                   help="comma-separated fields (or a template) whose change is an edit (default: the whole record)")
+    r.add_argument("--cursor", metavar="FIELD|TEMPLATE", help="a growing value (time, sequence) for {{cursor}} and --since")
+    r.add_argument("--parser-cmd", metavar="CMD", help="shell filter: the raw answer on stdin, records text on stdout")
+    f = p.add_argument_group("filters (all must pass)")
+    f.add_argument("--where", action="append", default=[], metavar="EXPR", help="field=value, field!=v, field>N, field~re, ...")
+    f.add_argument("--contains", action="append", default=[], metavar="TEXT", help="text contains any of these (no case)")
+    f.add_argument("--regex", action="append", default=[], metavar="RE", help="text matches any of these")
+    f.add_argument("--include-self", action="store_true", help="drop the recipe's not-self filter (loop risk)")
+    f.add_argument("--edits", action="store_true", help="also report records whose fingerprint changed")
+    f.add_argument("--initial", action="store_true", help="also report what is there at the first poll")
+    m = p.add_argument_group("run")
+    m.add_argument("--follow", action="store_true", help="run until stopped, one NDJSON batch per line")
+    m.add_argument("--once", action="store_true", help="poll once against the saved state")
+    m.add_argument("--exit-nonzero-on-changes", action="store_true", help="--once: exit 5 when something changed")
+    m.add_argument("--state", metavar="FILE", help="state file (default with --follow/--once: watches/NAME.json)")
+    m.add_argument("--name", metavar="NAME", help="name of an ad-hoc watch (state file and payloads)")
+    m.add_argument("--since", metavar="WHEN", help="report records after this (2h, an epoch, an ISO time); default: now")
+    m.add_argument("--interval", metavar="S", help="seconds between polls (default: the recipe's, else 10)")
+    m.add_argument("--timeout", metavar="DUR", help="stop after this (90s, 15m, 2h); wait mode exits 3")
+    m.add_argument("--max-failures", type=int, metavar="N", help="exit 1 after N failed polls in a row (default 3)")
+    m.add_argument("--coalesce-ttl", type=float, metavar="S", help="share identical reads for S seconds (default 3)")
+    a = p.add_argument_group("actions")
+    a.add_argument("--exec", metavar="CMD", help="run CMD per batch with the batch JSON on stdin")
+    a.add_argument("--webhook", metavar="URL", help="POST each batch (retried on failure)")
+    a.add_argument("--webhook-secret", metavar="SECRET", default=os.environ.get("CMCP_WEBHOOK_SECRET"),
+                   help="sign: X-Watch-Signature: sha256=<HMAC>; ${VAR} expands (default: $CMCP_WEBHOOK_SECRET)")
+    a.add_argument("--cooldown", metavar="S", help="--follow: minimum seconds between action runs (default 0)")
+    a.add_argument("--max-text", type=int, metavar="N", help="cut a record's text to N characters (default 4000)")
+
+
+def _template(value: str | None, *, join: bool = False) -> str | None:
+    """`key` -> `{{key}}`; `a,b` -> `{{a}}|{{b}}` (with join); a template stays as it is."""
+    if not value:
+        return None
+    if "{{" in value:
+        return value
+    parts = [v.strip() for v in value.split(",")] if join else [value.strip()]
+    return "|".join(f"{{{{{p}}}}}" for p in parts if p)
+
+
+def _is_param(token: str) -> bool:
+    return _KEY.match(token) is not None or token.lstrip().startswith("{") or token == "-"
+
+
+def _adhoc_spec(ctx: Context, ns: argparse.Namespace, server: str, tool: str, tokens: Sequence[str]) -> dict[str, object]:
+    extract: dict[str, object] = {}
+    if ns.format:
+        extract["format"] = ns.format
+    for key in ("items", "split", "pattern"):
+        if getattr(ns, key):
+            extract[key] = getattr(ns, key)
+    if ns.unwrap:
+        extract["unwrap"] = ns.unwrap
+    fields: dict[str, str] = {}
+    for item in ns.field:
+        name, sep, value = item.partition("=")
+        if not sep or not name:
+            raise UsageError(f"--field needs NAME=PATH or NAME=REGEX, got {item!r}")
+        fields[name] = value
+    if fields:
+        extract["fields"] = fields
+    spec: dict[str, object] = {"name": ns.name or f"{server or 'resource'}-{tool}".replace(" ", "-"), "extract": extract}
+    if ns.resource:
+        spec["resource"] = {"server": server, "uri": tool}
+    else:
+        resolver = Resolver(ctx.client(builtin=() if server else (tool,)))
+        name, tspec = resolver.target(server, tool)
+        input = parse_tool_args(tokens, tspec.input_schema, ctx.stdin)
+        missing = missing_required(tspec.input_schema, input)
+        if missing:
+            raise UsageError(f"missing required parameter(s): {', '.join(missing)} (see `cmcp help {server} {tool}`)")
+        spec |= {"server": server, "tool": tspec.name, "input": input}
+    for key, value in (("id", _template(ns.id)), ("fingerprint", _template(ns.fp, join=True)),
+                       ("cursor", _template(ns.cursor)), ("parser_cmd", ns.parser_cmd)):
+        if value:
+            spec[key] = value
+    return spec
+
+
+def _watch_overrides(ns: argparse.Namespace) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key in ("follow", "once", "include_self", "exit_nonzero_on_changes"):
+        if getattr(ns, key):
+            out[key] = True
+    for key in ("interval", "timeout", "max_failures", "state", "since", "exec", "webhook", "webhook_secret",
+                "cooldown", "max_text"):
+        value = getattr(ns, key)
+        if value is not None and value != "":
+            out[key] = value
+    return out
+
+
+def _watch_list(ctx: Context) -> int:
+    recipes = list_recipes()
+    try:
+        watches = sorted(ctx.config().raw_watches)
+    except ConfigError as exc:
+        ctx.note(f"warning: {exc}")
+        watches = []
+    rows = [{"kind": "recipe", "name": f"@{n}", "description": str(r.get("description") or ""), "file": str(path)}
+            for n, (path, r) in sorted(recipes.items())]
+    rows += [{"kind": "watch", "name": n, "description": "", "file": str(ctx.config().path)} for n in watches]
+    if ctx.json or not ctx.tty:
+        ctx.emit_json(rows)
+    else:
+        ctx.print("\\n".join(_table([[r["name"], r["description"]] for r in rows], ["NAME", "DESCRIPTION"])))
+    return EXIT_OK
+
+
+@command("watch", "wait for new or changed records of any tool, resource, recipe or named watch ($0, no model)", _watch_args)
+def cmd_watch(ctx: Context, ns: argparse.Namespace) -> int:
+    if ns.list:
+        return _watch_list(ctx)
+    target = list(ns.target)
+    filters = Filters(ns.where, ns.contains, ns.regex, True if ns.edits else None, True if ns.initial else None)
+    overrides = _watch_overrides(ns)
+    try:
+        if ns.recipe or (target and target[0].startswith("@")):
+            recipe = target.pop(0) if target and target[0].startswith("@") else None
+            params = parse_tool_args(target, None, ctx.stdin)
+            built = build_watch(recipe=recipe, recipe_file=ns.recipe, params=params, overrides=overrides, filters=filters)
+        elif ns.resource:
+            if len(target) != 2:
+                raise UsageError("--resource takes SERVER URI")
+            built = build_watch(spec=_adhoc_spec(ctx, ns, target[0], target[1], []), overrides=overrides, filters=filters)
+        elif len(target) == 1 or (len(target) > 1 and _is_param(target[1])):
+            params = parse_tool_args(target[1:], None, ctx.stdin)
+            built = build_watch(name=target[0], params=params, config=ctx.config(), overrides=overrides, filters=filters)
+        elif len(target) >= 2:
+            built = build_watch(spec=_adhoc_spec(ctx, ns, target[0], target[1], target[2:]), overrides=overrides, filters=filters)
+        else:
+            raise UsageError("nothing to watch: cmcp watch @recipe | NAME | SERVER TOOL (see cmcp watch --help, --list)")
+        if built.options.state is None and ns.name and (built.options.follow or built.options.once):
+            built.options.state = None  # the ad-hoc --name already names the state file
+        return run_watch(built, client=ctx.client(), out=ctx.out, err=ctx.err, pretty=ctx.tty,
+                         policy=ReadOnlyPolicy.from_config(ctx.config()), strict=bool(ctx.args.read_only),
+                         coalesce_ttl=ns.coalesce_ttl)
+    except WatchSpecError as exc:
+        ctx.note(f"usage error: {exc}")
+        return WATCH_USAGE
+    except WatchError as exc:
+        ctx.note(f"error: {exc}")
+        return WATCH_FAILED
 
 
 # --- Entry point ------------------------------------------------------------------------------------------------

@@ -1,0 +1,32 @@
+{
+  "$comment": "Copy watches.radar into ~/.config/claude-mcp-call/config.json, then: cmcp watch radar --once --exit-nonzero-on-changes (or --follow --webhook ...). Each source runs a recipe; the first --once run records a baseline. Profiles: give a source \"profile\": \"work\" to read it from ~/.claude-work.",
+  "watches": {
+    "radar": {
+      "interval": 60,
+      "webhook_secret": "${RADAR_WEBHOOK_SECRET:-}",
+      "sources": {
+        "slack-mentions": {
+          "recipe": "slack-mentions"
+        },
+        "slack-dms": {
+          "recipe": "slack-dms"
+        },
+        "jira": {
+          "recipe": "jira-issues"
+        },
+        "mail": {
+          "recipe": "m365-mail",
+          "params": {
+            "unread": "true"
+          }
+        },
+        "calendar": {
+          "recipe": "m365-calendar"
+        },
+        "teams": {
+          "recipe": "m365-teams"
+        }
+      }
+    }
+  }
+}

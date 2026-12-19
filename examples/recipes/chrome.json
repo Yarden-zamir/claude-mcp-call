@@ -1,0 +1,69 @@
+{
+  "description": "Claude in Chrome watches (run with `cmcp --chrome watch ...`). tab=<tabId from tabs_context_mcp>.",
+  "recipes": {
+    "chrome-page-text": {
+      "description": "the text of a tab changed (add --contains 'Deploy complete' to wait for a phrase)",
+      "interval": 5,
+      "params": {
+        "tab": {
+          "required": true,
+          "description": "tab id"
+        },
+        "server": {
+          "default": "chrome"
+        }
+      },
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "get_page_text",
+        "input": {
+          "tabId": "{{params.tab | int}}"
+        },
+        "coalesce_ttl": 1
+      },
+      "extract": {
+        "format": "text"
+      },
+      "emit": {
+        "kind": "page",
+        "tab": "{{params.tab}}"
+      }
+    },
+    "chrome-console": {
+      "description": "new console messages of a tab (pattern= filters them)",
+      "interval": 5,
+      "params": {
+        "tab": {
+          "required": true
+        },
+        "pattern": {
+          "default": ""
+        },
+        "server": {
+          "default": "chrome"
+        }
+      },
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "read_console_messages",
+        "input": {
+          "tabId": "{{params.tab | int}}",
+          "pattern": "{{params.pattern}}"
+        },
+        "coalesce_ttl": 1
+      },
+      "extract": {
+        "format": "blocks",
+        "split": "\\n",
+        "fields": {
+          "text": "^(.*\\S.*)$"
+        }
+      },
+      "id": "{{text}}",
+      "emit": {
+        "kind": "console",
+        "tab": "{{params.tab}}"
+      }
+    }
+  }
+}

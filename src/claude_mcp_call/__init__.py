@@ -3,6 +3,7 @@
 `Client` is the API: it talks to a shared, auto-started daemon that keeps warm `claude -p` workers (or, with
 `daemon=False`, runs them in this process). Every worker drives Claude Code over `stream-json` against a local
 `127.0.0.1` fake `/v1/messages` server, so no request ever reaches a real model. `verify()` proves it.
+`watch()` polls any tool or resource through the same workers and yields only new or changed records.
 """
 
 from .cli import main
@@ -25,6 +26,7 @@ from .engine import (
 from .policy import ReadOnlyPolicy, Verdict
 from .registry import Registry, RegistryError, ServerEntry, derive_slug
 from .verify import VerifyFailed, VerifyReport, verify
+from .watch import Event, Filters, Watcher, WatchError, WatchSpecError, watch
 
 __all__ = [
     "Answer",
@@ -33,6 +35,8 @@ __all__ = [
     "Config",
     "ConfigError",
     "DaemonError",
+    "Event",
+    "Filters",
     "Image",
     "ModelWasCalled",
     "OfferChanged",
@@ -50,6 +54,9 @@ __all__ = [
     "Verdict",
     "VerifyFailed",
     "VerifyReport",
+    "WatchError",
+    "WatchSpecError",
+    "Watcher",
     "Worker",
     "WorkerError",
     "WorkerState",
@@ -63,4 +70,5 @@ __all__ = [
     "resolve_profile",
     "stop_daemon",
     "verify",
+    "watch",
 ]

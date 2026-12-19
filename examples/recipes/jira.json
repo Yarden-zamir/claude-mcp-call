@@ -1,0 +1,151 @@
+{
+  "description": "Jira watches through the Atlassian MCP server. The first accessible site is used; pass cloud_id=... to pick one.",
+  "recipes": {
+    "jira-issues": {
+      "description": "issues matching JQL (default: assigned to you, updated recently): new ones, and changes of status or update time",
+      "interval": 60,
+      "params": {
+        "jql": {
+          "default": "assignee = currentUser() AND updated >= -2d ORDER BY updated DESC"
+        },
+        "cloud_id": {
+          "description": "Atlassian cloud id (default: the first site)"
+        },
+        "server": {
+          "default": "atlassian",
+          "description": "the Atlassian server key (cmcp ls)"
+        }
+      },
+      "setup": [
+        {
+          "as": "site",
+          "server": "{{params.server}}",
+          "tool": "getAccessibleAtlassianResources",
+          "extract": {
+            "format": "json",
+            "items": [
+              "data.resources",
+              "resources",
+              ""
+            ],
+            "fields": {
+              "cloud_id": "id",
+              "site_url": "url"
+            }
+          }
+        }
+      ],
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "searchJiraIssuesUsingJql",
+        "input": {
+          "cloudId": "{{params.cloud_id or setup.site.cloud_id or setup.site.cloudId}}",
+          "jql": "{{params.jql}}",
+          "maxResults": 25
+        }
+      },
+      "extract": {
+        "format": "json",
+        "items": "data.issues",
+        "fields": {
+          "text": "fields.summary",
+          "status": "fields.status.name",
+          "updated": "fields.updated",
+          "author": "fields.assignee.displayName"
+        }
+      },
+      "id": "{{key}}",
+      "fingerprint": "{{status}}|{{updated}}",
+      "edits": true,
+      "emit": {
+        "kind": "jira",
+        "permalink": "{{setup.site.site_url}}/browse/{{key}}"
+      }
+    },
+    "jira-comments": {
+      "description": "new comments on issues matching JQL (read when an issue's update time changes)",
+      "interval": 60,
+      "params": {
+        "jql": {
+          "default": "watcher = currentUser() AND updated >= -2d ORDER BY updated DESC"
+        },
+        "cloud_id": {},
+        "server": {
+          "default": "atlassian",
+          "description": "the Atlassian server key (cmcp ls)"
+        }
+      },
+      "setup": [
+        {
+          "as": "site",
+          "server": "{{params.server}}",
+          "tool": "getAccessibleAtlassianResources",
+          "extract": {
+            "format": "json",
+            "items": [
+              "data.resources",
+              "resources",
+              ""
+            ],
+            "fields": {
+              "cloud_id": "id",
+              "site_url": "url"
+            }
+          }
+        }
+      ],
+      "poll": {
+        "server": "{{params.server}}",
+        "tool": "searchJiraIssuesUsingJql",
+        "input": {
+          "cloudId": "{{params.cloud_id or setup.site.cloud_id}}",
+          "jql": "{{params.jql}}",
+          "maxResults": 25
+        }
+      },
+      "extract": {
+        "format": "json",
+        "items": "data.issues",
+        "fields": {
+          "updated": "fields.updated",
+          "summary": "fields.summary"
+        }
+      },
+      "id": "{{key}}",
+      "fingerprint": "{{updated}}",
+      "fanout": {
+        "trigger": "{{updated}}",
+        "prime": true,
+        "max": 10,
+        "server": "{{params.server}}",
+        "tool": "getJiraIssue",
+        "input": {
+          "cloudId": "{{params.cloud_id or setup.site.cloud_id}}",
+          "issueIdOrKey": "{{parent.key}}",
+          "fields": [
+            "comment"
+          ]
+        },
+        "extract": {
+          "format": "json",
+          "items": "fields.comment.comments",
+          "fields": {
+            "text": "body",
+            "author": "author.displayName",
+            "issue": "self"
+          }
+        },
+        "id": "{{parent.key}}:{{id}}",
+        "emit": {
+          "kind": "jira-comment",
+          "key": "{{parent.key}}",
+          "summary": "{{parent.summary}}",
+          "permalink": "{{setup.site.site_url}}/browse/{{parent.key}}"
+        }
+      },
+      "emit": {
+        "kind": "jira"
+      }
+    }
+  }
+}
