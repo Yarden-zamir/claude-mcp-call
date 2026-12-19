@@ -270,6 +270,10 @@ def build_command(settings_path: str | os.PathLike[str], *, claude: Sequence[str
     return command
 
 
+EXIT_DRAIN_SECONDS = 3.0  # after the process exits, how long its last stdout lines may take to be handled
+TIMEOUT_GRACE_SECONDS = 0.5
+
+
 def sanitize_name(name: str) -> str:
     """Claude Code's MCP tool naming: characters outside [A-Za-z0-9_-] become `_`."""
     return "".join(ch if ch in TOOL_NAME_CHARS else "_" for ch in name)
@@ -1313,14 +1317,37 @@ class Worker:
                     return
                 proc = self._proc
                 if proc is None or proc.poll() is not None:
+                    # The exit can beat the stdout reader: let it drain what the process wrote (bounded), then judge
+                    # the evidence again before calling this an ordinary failure.
+                    self._drain_stdout(EXIT_DRAIN_SECONDS)
+                    if self._violation is not None:
+                        self.state = WorkerState.BROKEN
+                        raise ModelWasCalled(self._violation)
+                    if predicate():
+                        return
                     self.state = WorkerState.BROKEN
                     code = None if proc is None else proc.returncode
                     raise WorkerError(f"claude exited during {what} (code {code}): {self._stderr_tail()}")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    self._cv.wait(TIMEOUT_GRACE_SECONDS)  # a line already read may still be on its way to _on_event
+                    if self._violation is not None:
+                        self.state = WorkerState.BROKEN
+                        raise ModelWasCalled(self._violation)
                     self.state = WorkerState.BROKEN
                     raise WorkerError(f"claude did not finish {what} within {timeout:.0f} s")
                 self._cv.wait(min(remaining, 0.25))
+
+    def _drain_stdout(self, seconds: float) -> None:
+        """With `_cv` held: wait (releasing it) until the stdout reader has handled everything the exited process
+        wrote, at most `seconds` (a helper that inherited the pipe can keep it open)."""
+        until = time.monotonic() + seconds
+        reader = next((r for r in self._readers if r.name == "cmcp-stdout"), None)
+        while reader is not None and reader.is_alive() and self._violation is None:
+            left = until - time.monotonic()
+            if left <= 0:
+                return
+            self._cv.wait(min(left, 0.05))
 
     def _send_user(self, content: str, what: str, timeout: float | None = None) -> JSON:
         """Send one user message and return its `result` event, consumed from the inbox."""

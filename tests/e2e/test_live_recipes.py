@@ -53,7 +53,14 @@ def connected(base_env: dict[str, str]) -> set[str]:
     return {str(r["slug"]) for r in rows if r.get("status") == "connected"}
 
 
+# Watches run only positive reads; these search tools need an explicit allow, as the recipe files say.
+READ_ALLOW = ["outlook_email_search", "outlook_calendar_search", "chat_message_search"]
+
+
 def initial(env: dict[str, str], tmp_path: Path, recipe: str, *params: str) -> list[dict]:
+    config = tmp_path / "config" / "claude-mcp-call" / "config.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(json.dumps({"read_only": {"allow": READ_ALLOW}}))
     done = subprocess.run([*COMMAND, "watch", f"@{recipe}", *params, "--initial", "--once", "--state", str(tmp_path / "s.json")],
                           env=env | {"XDG_CONFIG_HOME": str(tmp_path / "config")}, capture_output=True, text=True,
                           timeout=180, check=False)
@@ -126,5 +133,6 @@ def test_jira_comment_events(base_env: dict[str, str], connected: set[str], tmp_
     comments = [e for e in events if e["kind"] == "jira-comment"]
     assert comments, f"no comments read for {JIRA_ISSUE}: {events}"
     for e in comments:
-        assert e["key"] == JIRA_ISSUE and e["text"] and e["author"]
+        assert e["issue_key"] == JIRA_ISSUE and str(e["key"]).startswith(f"{JIRA_ISSUE}:") and e["text"] and e["author"]
         assert str(e["permalink"]).endswith(f"/browse/{JIRA_ISSUE}")
+    assert len({e["key"] for e in comments}) == len(comments)  # one event per comment

@@ -1,4 +1,5 @@
 import os
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -496,6 +497,41 @@ def test_a_model_report_followed_by_an_exit_is_model_was_called(fake_claude: tup
 def test_a_model_report_during_clear_then_exit_is_model_was_called(fake_claude: tuple[str, ...], profile: Path,
                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FAKE_CLEAR_BAD_EXIT", "1")  # the boot's own /clear reports a real model, then the process exits
+    worker = Worker(claude=fake_claude, config_dir=profile, timeout=10)
+    with pytest.raises(ModelWasCalled, match="served_by_anthropic=True"):
+        worker.start()
+    assert worker.state is WorkerState.CLOSED
+
+
+@pytest.fixture
+def slow_model_report(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The stdout reader handles the bad system:init 450 ms late, so the process exit is seen first."""
+    original = Worker._on_event
+
+    def late(self: Worker, event: dict) -> None:
+        if event.get("type") == "system" and event.get("subtype") == "init" and event.get("served_by_anthropic") is True:
+            time.sleep(0.45)
+        original(self, event)
+
+    monkeypatch.setattr(Worker, "_on_event", late)
+
+
+@pytest.mark.usefixtures("slow_model_report")
+def test_a_late_model_report_still_beats_the_exit_during_a_turn(fake_claude: tuple[str, ...], profile: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_BAD_FROM", "2")
+    monkeypatch.setenv("FAKE_SERVED", "true")
+    monkeypatch.setenv("FAKE_EXIT_AFTER_INIT", "1")
+    with Worker(claude=fake_claude, config_dir=profile, timeout=10) as worker:
+        with pytest.raises(ModelWasCalled, match="served_by_anthropic=True"):
+            worker.call("echo", "echo", {"x": 1})
+        assert worker.state is WorkerState.BROKEN
+
+
+@pytest.mark.usefixtures("slow_model_report")
+def test_a_late_model_report_still_beats_the_exit_during_clear(fake_claude: tuple[str, ...], profile: Path,
+                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_CLEAR_BAD_EXIT", "1")
     worker = Worker(claude=fake_claude, config_dir=profile, timeout=10)
     with pytest.raises(ModelWasCalled, match="served_by_anthropic=True"):
         worker.start()

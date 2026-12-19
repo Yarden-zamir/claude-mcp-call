@@ -945,7 +945,7 @@ examples (recipes: cmcp watch --list; the repository ships examples/recipes):
   cmcp watch @chat-thread url=https://chat.example.com/archives/C123/p1796220616163369 --timeout 2h
   cmcp watch @chat-channel channel=C123 --contains outage --follow --exec 'notify-send "$(cat)"'
   cmcp watch tracker search_issues query='assignee = me' --items data.issues --id key --fp fields.updated --edits
-  cmcp watch docs --resource file:///status.md --format text --contains done
+  cmcp watch --resource docs file:///status.md --format text --contains done
   cmcp watch radar --once --exit-nonzero-on-changes
 """
 

@@ -146,7 +146,7 @@
         "id": "{{parent.key}}:{{id}}",
         "emit": {
           "kind": "jira-comment",
-          "key": "{{parent.key}}",
+          "issue_key": "{{parent.key}}",
           "summary": "{{parent.summary}}",
           "permalink": "{{setup.site.site_url}}/browse/{{parent.key}}"
         }

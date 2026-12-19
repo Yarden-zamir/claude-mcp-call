@@ -78,7 +78,7 @@ cmcp mcp --only chat,docs --http 127.0.0.1:8765  # Streamable HTTP at http://127
   Without `--only`, every connected server is offered under its slug. `--builtin WebFetch` adds built-ins as one more
   source (`builtin__WebFetch`). `--profile`, `--cwd` and `--chrome` work as on the command line.
 - `--only` must name at least one server; an empty `--only ""` is an error, never "everything".
-- `--http` binds exactly `127.0.0.1`, `::1` or `localhost` (as `127.0.0.1`) and refuses `0.0.0.0`, `127.0.0.2` or
+- `--http` binds exactly `127.0.0.1` (`localhost` means `127.0.0.1`) and refuses IPv6 (`::1` too), `0.0.0.0`, `127.0.0.2` or
   any other address. Requests whose `Host` is not one of those names, or whose `Origin` is present but not an
   http(s) origin on one of them (`null` included), get 403. `initialize` opens a session (`Mcp-Session-Id`) that
   remembers the negotiated protocol version; an unsupported or different `MCP-Protocol-Version` header gets 400
@@ -164,7 +164,9 @@ delivered before the exit; a wait that already has events exits `0`. A rate-limi
 and report, and the command exits `1` only when every source failed.
 
 Each event is the record's fields plus `event_id`, `change` (`new` or `edited`), `watch`, `source` and `key` (the
-record id). `event_id` is the same for the same record and change on every run, so receivers can drop repeats. It
+record id; recipes name other ids differently, such as `issue_key` on Jira comments, and an `emit` may not set
+these five names). `event_id` is the same for the same record and change on every run, so receivers can drop
+repeats. It
 is namespaced by what the source reads (its call and parameters) and the profile, so the same reaction on two
 messages, or the same record in two profiles, never shares an id.
 
@@ -183,7 +185,10 @@ messages, or the same record in two profiles, never shares an id.
   identity; one written by another watch is not used (the watch starts fresh and says so) and is replaced only after
   a poll that read something. A run locks `<state>.lock` from reading the state through delivery: a second
   `--once` waits for the first (up to 2 min), a second `--follow` or wait (or Python `watch()` on the same file) is
-  refused, so an event is never claimed twice.
+  refused, so an event is never claimed twice. Inside the file, each source's cursors, seen ids, owed reads and
+  floor are kept per resolved route (exact server names and profile folders), and event ids include it: when a
+  `default_profile` change or a refresh routes a source to another profile, it starts fresh there instead of
+  hiding that profile's records behind the other's.
 - Actions per batch: `--exec CMD` (the batch JSON on stdin) and `--webhook URL`. With `--webhook-secret SECRET` (or
   `$CMCP_WEBHOOK_SECRET`; `${VAR}` expands) every POST carries `X-Watch-Signature: sha256=<HMAC-SHA256 of the
   body>` and `X-Watch-Event-Id`. Deliveries a batch owes are saved in the same write that marks its records seen,
@@ -195,13 +200,15 @@ messages, or the same record in two profiles, never shares an id.
 - `--interval S` (overrides every source's own; default: the recipe's, else 10), `--timeout DUR`,
   `--coalesce-ttl S` (identical reads within S seconds share one upstream call across every watcher on the daemon;
   default 3), `--max-text N`.
-- A watch only runs reads. Every server key resolves to its exact name in the source's profile first, the tool to
-  the canonical name that server offers (the spelling given, or Claude Code's sanitized form), the policy checks that
-  name against the key and the exact server name (so `read_only.deny` globs on either apply), and the call is
-  dispatched with exactly that tool, server and profile folder. Python `watch()` and `Watcher` apply the configured
-  `read_only` rules too. A tool whose name has a write or action word (see
-  read-only mode), or that `read_only.deny` names, is refused before anything runs; permit a read tool with such a
-  name through `read_only.allow`. With `--read-only`, every polled tool must pass the full read-only classifier.
+- A watch only runs reads: it calls its tools again and again, so read-only mode is always on for watches. Every
+  polled tool needs a positive verdict from the fail-closed classifier (a read prefix such as `get_`, `list_`,
+  `read_` or `search_`, a known read name, or an explicit `read_only.allow` entry); writes, actions and names it
+  does not recognize (`mark_as_read`, `outlook_email_search`) are refused before anything runs. Add a real read
+  that the classifier does not recognize to `read_only.allow`. Every server key resolves to its exact name in the
+  source's profile first, the tool to the canonical name that server offers (the spelling given, or Claude Code's
+  sanitized form), the policy checks that name against the key and the exact server name (so `read_only.deny`
+  globs on either apply), and the call is dispatched with exactly that tool, server and profile folder. Python
+  `watch()` and `Watcher` apply the configured `read_only` rules too.
   `ListMcpResourcesTool` and `ReadMcpResourceTool` need a server (`"resource": {"server", "uri"}` or a `server`
   input) and are checked against it; a spec that mixes a resource with another tool is refused, and so is a
   `paginate` that would change a resource tool's `server`.
@@ -216,7 +223,9 @@ A recipe is pure JSON: no code, no vendor logic in `cmcp`. `@name` looks in `$CM
 
 The examples in [`examples/recipes`](examples/recipes) cover Slack (`slack-thread`, `slack-reactions`,
 `slack-channel` with replies inside its threads, `slack-dms` read directly from your active DMs, `slack-dms-search`,
-`slack-mentions`, `slack-my-threads`, `slack-search`), Microsoft 365 (`m365-mail`, `m365-calendar`, `m365-teams`),
+`slack-mentions`, `slack-my-threads`, `slack-search`), Microsoft 365 (`m365-mail`, `m365-calendar`, `m365-teams`;
+their search tools need `{"read_only": {"allow": ["outlook_email_search", "outlook_calendar_search",
+"chat_message_search"]}}` in the config),
 Jira (`jira-issues`, `jira-comments`), Grafana (`grafana-alert-groups`, `grafana-incidents`) and Claude in Chrome
 (`chrome-page-text`, `chrome-console`). Measured on the live Slack battery (`tests/e2e`): a thread reply woke the
 waiter 4.8 s after it was sent, a reaction 5.2 s, a reply inside a channel thread 4.0 s, a DM through the direct
@@ -336,8 +345,9 @@ with Client() as c:                                   # talks to the shared daem
   ```
 
   `once=True` (with `state=`) polls one time; `parser=fn` turns an answer's text into records (a list of dicts)
-  for any format the extractors do not cover. `WatchError` means a source keeps failing; `WatchSpecError` a bad
-  spec. `Watcher` is the polling object under both.
+  for any format the extractors do not cover. `WatchError` means a source keeps failing (with `once=True`, also a
+  poll where every read failed: an outage never looks like an empty batch); `WatchSpecError` a bad spec. `Watcher`
+  is the polling object under both.
 - A tool name that clashes with a `Server` method (`call`, `run`, `schema`, `tools`, `resources`,
   `read_resource`) is reachable as `srv["schema"](...)`.
 

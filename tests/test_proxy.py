@@ -295,7 +295,9 @@ def test_http_refuses_non_loopback_binds(spec: str) -> None:
 def test_parse_bind_loopback() -> None:
     assert parse_bind("127.0.0.1:8765") == ("127.0.0.1", 8765)
     assert parse_bind("localhost:0") == ("127.0.0.1", 0)
-    assert parse_bind("[::1]:9") == ("::1", 9)
+    for ipv6 in ("[::1]:9", "::1", "[::1]"):  # loopback, but the boundary is IPv4 127.0.0.1 only
+        with pytest.raises(ValueError, match="refusing to listen"):
+            parse_bind(ipv6)
     assert parse_bind("8765") == ("127.0.0.1", 8765)
     with pytest.raises(ValueError, match="needs HOST:PORT"):
         parse_bind("127.0.0.1:http")
@@ -303,6 +305,8 @@ def test_parse_bind_loopback() -> None:
         HttpProxy(Proxy(StubBackend()), "0.0.0.0", 0)
     with pytest.raises(ValueError, match="refusing"):
         HttpProxy(Proxy(StubBackend()), "127.0.0.2", 0)
+    with pytest.raises(ValueError, match="refusing"):
+        HttpProxy(Proxy(StubBackend()), "::1", 0)
     local = HttpProxy(Proxy(StubBackend()), "localhost", 0)
     try:
         assert local.host == "127.0.0.1" and local.url.startswith("http://127.0.0.1:")
@@ -363,11 +367,11 @@ def test_http_rejects_foreign_host_origin_and_bad_bodies(http_proxy: HttpProxy) 
     for origin in ("https://evil.example", "null", "http://127.0.0.2:3000", "http://localhost:abc", "file://", "localhost",
                    "http://localhost/path", "chrome-extension://abc", "", "http://user@localhost", "http://user:pw@127.0.0.1",
                    "http://localhost?x=1", "http://localhost#f", "http://localhost:99999", "http://localhost:80/",
-                   "http://localhost:3000@evil.example", "http://[::1]x"):
+                   "http://localhost:3000@evil.example", "http://[::1]x", "https://[::1]:3000", "http://[::1]"):
         status, headers, _ = post(http_proxy, init, {"Origin": origin})
         assert status == 403 and "Mcp-Session-Id" not in headers, origin
     assert post(http_proxy, init, {"Origin": "http://localhost:3000"})[0] == 200
-    assert post(http_proxy, init, {"Origin": "https://[::1]:3000", "Host": "[::1]:1"})[0] == 200
+    assert post(http_proxy, init, {"Host": "[::1]:1"})[0] == 403
     conn = http.client.HTTPConnection("127.0.0.1", http_proxy.port, timeout=10)
     conn.request("POST", "/mcp", body=b"{oops", headers={"Content-Type": "application/json"})
     response = conn.getresponse()

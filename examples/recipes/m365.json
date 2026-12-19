@@ -1,5 +1,5 @@
 {
-  "description": "Microsoft 365 watches (Outlook mail and calendar, Teams) through the Microsoft 365 connector.",
+  "description": "Microsoft 365 watches (Outlook mail and calendar, Teams) through the Microsoft 365 connector. Their search tools do not start with a read word, so a watch runs them only after you list them in the config: {\"read_only\": {\"allow\": [\"outlook_email_search\", \"outlook_calendar_search\", \"chat_message_search\"]}}.",
   "recipes": {
     "m365-mail": {
       "description": "new mail in a folder (default Inbox); unread=true keeps only unread mail",

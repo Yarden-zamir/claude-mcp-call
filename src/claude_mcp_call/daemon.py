@@ -80,8 +80,11 @@ __all__ = [
 PROTOCOL = 3  # 2: `exact` routing and `resolve`; 3: per-call `profile`
 try:
     VERSION = importlib.metadata.version("claude-mcp-call")
-except importlib.metadata.PackageNotFoundError:
-    VERSION = "0"
+except importlib.metadata.PackageNotFoundError:  # a source-folder install (Homebrew) writes VERSION beside the package
+    try:
+        VERSION = Path(__file__).with_name("VERSION").read_text().strip() or "0"
+    except OSError:
+        VERSION = "0"
 
 IDLE_EXIT = 600.0
 MAX_COALESCE_TTL = 300.0

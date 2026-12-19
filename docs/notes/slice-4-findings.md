@@ -149,3 +149,32 @@ Slack answer shapes the recipes rely on (anonymized copies live in `tests/test_w
     with comments), and checks one `jira-issues` event and at least one `jira-comments` event for it. Here the
     Atlassian plugin is installed but disabled in both profiles, and the server at `https://mcp.atlassian.com/v2/mcp`
     answers `needs-auth`, so the gate fails as designed until someone logs in interactively.
+
+## Review round 3 changes
+
+1. **Exit vs. the stdout reader.** When the process has exited, `Worker._wait` lets the stdout reader drain (up to
+   3 s, `EXIT_DRAIN_SECONDS`) and checks the evidence again before raising `WorkerError`; on a timeout it waits
+   0.5 s more for a line already read. Tests delay the handling of the bad `system:init` by 450 ms, for a turn and
+   for the boot `/clear`; both fail without the fix.
+2. **Owed fanout reads before resolution.** The pending read is saved with its parent before the child call is
+   resolved; a missing child tool (or an unresolvable server) in planning or replay counts as a failure.
+3. **Partial failures count.** A failed item read, an unreadable answer or an unplannable fanout counts once per
+   source, preferring a rate limit (which backs the source off); healthy items still report; counters reset only
+   after a poll where every read of the source worked.
+4. **Route-bound state.** Before each poll every server key of a source (setup, poll, fanout; templates from its
+   parameters) is resolved; the set of (key, profile asked, exact name, profile folder) is the route. Source state
+   (`sources["name@route"]`), seen ids (`seen["seen_as@route"]`), floors and owed reads are kept per route, and
+   event ids include it.
+5. **Python `once` outage.** `watch(once=True)` raises `WatchError` (or the source's `WatchFailed`) when no source
+   read anything, before yielding; quiet and partial polls still yield.
+6. **Positive reads only.** Watches always classify with read-only mode on (a passed policy keeps its globs but is
+   enabled). Unrecognized names need `read_only.allow`; the Microsoft 365 recipes document the three entries they
+   need, and the radar example config carries them.
+7. **Jira comment events** carry `issue_key`; `key` stays the comment's record id (`K-1:9`). An `emit` that sets a
+   reserved event key (`event_id`, `change`, `watch`, `source`, `key`) is refused.
+8. **Live Jira gate**: still open. It needs the interactive Atlassian login (see round 2, item 13).
+9. **The HTTP proxy is IPv4 loopback only.** `parse_bind` and `HttpProxy` accept only `127.0.0.1` (`localhost`
+   normalized to it); `::1` is refused, and `[::1]` Host or Origin headers get 403.
+
+Also: a source-folder install reads its version from a `VERSION` file beside the package (the Homebrew formula
+writes it and its test checks both commands' `--version`), and the `cmcp watch --help` resource example is fixed.

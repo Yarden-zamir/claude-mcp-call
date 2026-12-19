@@ -44,7 +44,7 @@ PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR =
 RESOURCE_NOT_FOUND = -32002
 MAX_BODY = 64 * 1024 * 1024
 MAX_SESSIONS = 1024
-LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1"})  # IPv4 loopback only: localhost means 127.0.0.1
 
 type JSON = dict[str, object]
 
@@ -438,11 +438,11 @@ def serve_stdio(proxy: Proxy, stdin: Iterable[bytes] | None = None, stdout: IO[b
 
 
 def _is_loopback(host: str) -> bool:
-    """Exactly `127.0.0.1`, `::1` or `localhost` (no other 127/8 address, no other spelling)."""
+    """Exactly `127.0.0.1` or `localhost` (no other 127/8 address, no IPv6, no other spelling)."""
     return host.lower() in LOOPBACK_NAMES
 
 
-_LOOPBACK_HOST = r"(?:127\.0\.0\.1|localhost|\[::1\])"
+_LOOPBACK_HOST = r"(?:127\.0\.0\.1|localhost)"
 _AUTHORITY = re.compile(rf"{_LOOPBACK_HOST}(?::(?P<port>[0-9]{{1,5}}))?", re.IGNORECASE)
 _ORIGIN = re.compile(rf"https?://{_LOOPBACK_HOST}(?::(?P<port>[0-9]{{1,5}}))?", re.IGNORECASE)
 
@@ -452,7 +452,7 @@ def _port_ok(match: re.Match[str] | None) -> bool:
 
 
 def _host_ok(host: str) -> bool:
-    """A `Host` header is accepted only as an entire loopback authority: `127.0.0.1`, `localhost` or `[::1]`,
+    """A `Host` header is accepted only as an entire loopback authority: `127.0.0.1` or `localhost`,
     optionally with `:PORT`. Anything else (suffixes, user info, other addresses) fails."""
     return _port_ok(_AUTHORITY.fullmatch(host))
 
@@ -464,8 +464,8 @@ def _origin_ok(origin: str) -> bool:
 
 
 def parse_bind(spec: str) -> tuple[str, int]:
-    """`127.0.0.1:8765`, `[::1]:8765`, `localhost:8765` or a bare port. Anything else (`0.0.0.0`, `::`,
-    `127.0.0.2`, a LAN address, another host name) raises ValueError. `localhost` binds `127.0.0.1`."""
+    """`127.0.0.1:8765`, `localhost:8765` or a bare port. Anything else (`0.0.0.0`, `::`, `::1`, `127.0.0.2`, a LAN
+    address, another host name) raises ValueError. `localhost` binds `127.0.0.1`."""
     text = spec.strip()
     if text.isdigit():
         host, port_text = "127.0.0.1", text
@@ -478,7 +478,7 @@ def parse_bind(spec: str) -> tuple[str, int]:
             host, port_text = text, ""
     if not host or not _is_loopback(host):
         raise ValueError(f"refusing to listen on {host or spec!r}: --http binds only loopback addresses "
-                         "(127.0.0.1, ::1 or localhost), so no other machine can call your tools")
+                         "(127.0.0.1 or localhost), so no other machine can call your tools")
     try:
         port = int(port_text)
     except ValueError:
@@ -538,24 +538,22 @@ class HttpProxy:
 
     def __init__(self, proxy: Proxy, host: str = "127.0.0.1", port: int = 0, *, token: str | None = None, path: str = "/mcp"):
         if not _is_loopback(host):
-            raise ValueError(f"refusing to listen on {host!r}: only 127.0.0.1, ::1 or localhost are allowed")
-        host = "127.0.0.1" if host.lower() == "localhost" else host
+            raise ValueError(f"refusing to listen on {host!r}: only 127.0.0.1 or localhost are allowed")
+        host = "127.0.0.1"  # localhost is normalized; nothing else is accepted
         self.proxy = proxy
         self.token = token
         self.path = path
         self.sessions: dict[str, str] = {}  # session id -> negotiated protocol version (insertion-ordered)
         self._lock = threading.Lock()
         handler = self._handler()
-        server_class = type("_Http6", (_HttpServer,), {"address_family": socket.AF_INET6}) if ":" in host else _HttpServer
-        self.server = server_class((host, port), handler)
+        self.server = _HttpServer((host, port), handler)
         self.host = host
         self.port = int(self.server.server_address[1])
         self._thread: threading.Thread | None = None
 
     @property
     def url(self) -> str:
-        host = f"[{self.host}]" if ":" in self.host else self.host
-        return f"http://{host}:{self.port}{self.path}"
+        return f"http://{self.host}:{self.port}{self.path}"
 
     def start(self) -> HttpProxy:
         self._thread = threading.Thread(target=self.server.serve_forever, name="cmcp-mcp-http", daemon=True)

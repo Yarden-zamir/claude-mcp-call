@@ -14,6 +14,7 @@ class ClaudeMcpCall < Formula
     # The package uses only the Python standard library, so it installs as a plain source folder.
     # -P keeps the current folder off sys.path, so a local claude_mcp_call.py cannot replace the package.
     libexec.install "src/claude_mcp_call"
+    (libexec/"claude_mcp_call/VERSION").write "#{version}\n" # no distribution metadata in a source-folder install
     pkgshare.install "examples/recipes"
     pkgshare.install "config.schema.json"
     %w[claude-mcp-call cmcp].each do |name|
@@ -39,7 +40,8 @@ class ClaudeMcpCall < Formula
   end
 
   test do
-    assert_match "claude-mcp-call", shell_output("#{bin}/cmcp --version")
+    assert_equal "claude-mcp-call #{version}", shell_output("#{bin}/cmcp --version").strip
+    assert_equal "claude-mcp-call #{version}", shell_output("#{bin}/claude-mcp-call --version").strip
     assert_match "usage: cmcp watch", shell_output("#{bin}/cmcp watch --help")
     (testpath/"claude_mcp_call.py").write "raise SystemExit('the local file ran')\n"
     cd testpath do

@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -120,6 +121,12 @@ def items_source(**extra: object) -> dict[str, object]:
             "id": "{{id}}", "fingerprint": "{{title}}", **extra}
 
 
+def keyed(table: Mapping[str, Any], name: str) -> Any:
+    """A source's saved entry: keyed by its name and the route it resolved to (`name@route`)."""
+    (value,) = [v for k, v in table.items() if k == name or k.startswith(f"{name}@")]
+    return value
+
+
 def answer(*items: Mapping[str, object]) -> str:
     return json.dumps({"items": list(items)})
 
@@ -149,6 +156,7 @@ def test_edits_are_reported_with_a_deterministic_event_id() -> None:
     (event,) = w.poll([source])
     assert event.change == "edited"
     again = Watcher([source], client=FakeClient(lambda c: "{}"))
+    again._ensure_route(source)  # the same route: the same id
     assert event.event_id == again._event(source, {"id": 1}, "1", change="edited", fp=event_fp(event), scope=again._scope(source),
                                           emit={}).event_id
 
@@ -164,7 +172,7 @@ def test_floor_reports_records_after_the_start_even_on_the_first_poll() -> None:
     source = compile_source("items", items_source(cursor="{{ts}}", floor="{{epoch}}"))
     w = Watcher([source], client=client, clock=clock)
     assert [e.id for e in w.poll()] == ["new"]
-    assert json.loads(json.dumps(w.state))["sources"]["items"]["streams"]["main"]["cursor"] == "100.2"
+    assert keyed(json.loads(json.dumps(w.state))["sources"], "items")["streams"]["main"]["cursor"] == "100.2"
 
 
 def test_since_reports_existing_records_without_a_cursor() -> None:
@@ -211,13 +219,13 @@ def test_setup_runs_in_waves_and_refreshes() -> None:
         seen.append(f"{call.tool}:{json.dumps(call.input, sort_keys=True)}")
         if call.tool == "whoami":
             return json.dumps({"uid": "U1"})
-        if call.tool == "groups":
+        if call.tool == "list_groups":
             return json.dumps([{"gid": f"g-{call.input['owner']}"}])
         return answer()
 
     source = compile_source("items", items_source(input={"g": "{{setup.groups.0.gid}}"}, setup=[
         {"as": "me", "server": "tracker", "tool": "whoami", "extract": {"format": "json"}},
-        {"as": "groups", "server": "tracker", "tool": "groups", "input": {"owner": "{{setup.me.uid}}"}, "many": True,
+        {"as": "groups", "server": "tracker", "tool": "list_groups", "input": {"owner": "{{setup.me.uid}}"}, "many": True,
          "refresh_every": 60, "extract": {"format": "json"}}]))
     w = Watcher([source], client=FakeClient(handler), clock=clock)
     w.poll()
@@ -225,8 +233,8 @@ def test_setup_runs_in_waves_and_refreshes() -> None:
     w.poll([source])
     clock.now = 61
     w.poll([source])
-    assert seen == ['whoami:{}', 'groups:{"owner": "U1"}', 'list_items:{"g": "g-U1"}', 'list_items:{"g": "g-U1"}',
-                    'groups:{"owner": "U1"}', 'list_items:{"g": "g-U1"}']
+    assert seen == ['whoami:{}', 'list_groups:{"owner": "U1"}', 'list_items:{"g": "g-U1"}', 'list_items:{"g": "g-U1"}',
+                    'list_groups:{"owner": "U1"}', 'list_items:{"g": "g-U1"}']
 
 
 def test_setup_that_finds_nothing_is_a_failure() -> None:
@@ -239,13 +247,13 @@ def test_setup_that_finds_nothing_is_a_failure() -> None:
 
 def test_foreach_reads_each_item_with_its_own_cursor_and_dedupes_items() -> None:
     def handler(call: Call) -> str:
-        if call.tool == "active":
+        if call.tool == "list_active":
             return json.dumps([{"room": "r1"}, {"room": "r2"}, {"room": "r1"}])
         room = str(call.input["room"])
         return answer({"id": f"{room}:1", "ts": "1" if room == "r1" else "2", "title": room})
 
     source = compile_source("items", items_source(
-        setup=[{"as": "rooms", "many": True, "server": "tracker", "tool": "active", "extract": {"format": "json"}}],
+        setup=[{"as": "rooms", "many": True, "server": "tracker", "tool": "list_active", "extract": {"format": "json"}}],
         poll={"server": "tracker", "tool": "read_room", "foreach": "setup.rooms", "key": "{{item.room}}",
               "input": {"room": "{{item.room}}", "after": "{{cursor}}"}},
         cursor="{{ts}}", emit={"room": "{{item.room}}"}))
@@ -307,7 +315,7 @@ def test_fanout_failure_is_retried_and_prime_reads_at_first_sight() -> None:
                                                           "tool": "read_replies", "id": "{{rid}}"}))
     w = Watcher([source], client=client, say=logs.append)
     assert w.poll() == [] and any("fanout read for p failed" in line for line in logs)
-    assert "items: fanout read failed (1/3): boom" in logs[-1]
+    assert "items: partial read failed (1/3): boom" in logs[-1]
     fail["on"] = False
     assert w.poll([source]) == []  # the retried prime read is a baseline
     assert client.tools_called().count("read_replies") == 2
@@ -325,10 +333,10 @@ def test_pagination_follows_cursors_up_to_max_pages() -> None:
 
 
 def test_parser_cmd_and_python_parser() -> None:
-    source = compile_source("items", {"server": "s", "tool": "t", "parser_cmd": "tr a-z A-Z", "extract": {"format": "text"}})
+    source = compile_source("items", {"server": "s", "tool": "read_t", "parser_cmd": "tr a-z A-Z", "extract": {"format": "text"}})
     (event,) = Watcher([source], client=FakeClient(lambda c: "hello"), since=0).poll()
     assert event["text"] == "HELLO"
-    parsed = compile_source("items", {"server": "s", "tool": "t", "id": "{{n}}"},
+    parsed = compile_source("items", {"server": "s", "tool": "read_t", "id": "{{n}}"},
                             filters=Filters(parser=lambda text: [{"n": n} for n in text.split(",")]))
     assert [e.id for e in Watcher([parsed], client=FakeClient(lambda c: "a,b"), since=0).poll()] == ["a", "b"]
 
@@ -355,17 +363,18 @@ def test_resource_watch_reads_the_resolved_server() -> None:
 # --- Policy, failures, rate limits -------------------------------------------------------------------------
 
 
-def test_write_tools_never_run_from_a_watch() -> None:
-    client = FakeClient(lambda c: "{}")
-    with pytest.raises(WatchSpecError, match="not a read"):
-        Watcher([compile_source("x", {"server": "chat", "tool": "send_message"})], client=client).poll()
+def test_only_positive_reads_run_from_a_watch() -> None:
+    """A watch repeats its calls, so read-only mode is always on: writes, actions and unrecognized names (even
+    `mark_as_read`, which reads like a read) never run; an explicit read_only.allow entry permits a real read."""
+    client = FakeClient(lambda c: "{}", tools=["send_message", "mailbox_search", "mark_as_read"])
+    for tool in ("send_message", "mailbox_search", "mark_as_read"):
+        for policy in (None, ReadOnlyPolicy(enabled=False)):
+            with pytest.raises(WatchSpecError, match="not a known read"):
+                Watcher([compile_source("x", {"server": "chat", "tool": tool})], client=client, policy=policy).poll()
     assert client.calls == []
     unknown = compile_source("x", {"server": "chat", "tool": "mailbox_search"})
-    Watcher([unknown], client=client).poll()  # not a known read, but no write word: allowed unless strict
-    with pytest.raises(WatchSpecError, match="not a read"):
-        Watcher([unknown], client=client, strict=True, policy=ReadOnlyPolicy()).poll()
-    allowed = ReadOnlyPolicy(allow=("send_message",))
-    Watcher([compile_source("x", {"server": "chat", "tool": "send_message"})], client=client, policy=allowed).poll()
+    Watcher([unknown], client=client, policy=ReadOnlyPolicy(enabled=False, allow=("mailbox_search",))).poll()
+    assert [c.tool for c, _, _ in client.calls] == ["mailbox_search"]
 
 
 def test_fail_fast_after_max_failures_and_success_resets() -> None:
@@ -739,6 +748,7 @@ def test_cli_watch_recipe_wait_mode_with_filters(monkeypatch: pytest.MonkeyPatch
 
 
 def test_cli_adhoc_watch_types_input_from_the_schema(home_with_fake: Path) -> None:
+    write_config({"read_only": {"allow": ["echo"]}})  # the fake server's `echo` is not a known read name
     code, out, err = cmcp("--no-daemon", "watch", "echo", "echo", "text=hi", "--format", "text", "--initial", "--timeout", "30")
     assert code == 0, err
     (event,) = json.loads(out)
@@ -785,10 +795,10 @@ def test_resource_tools_need_a_resolved_server_and_are_checked_against_it() -> N
         Watcher([unscoped], client=client, strict=True, policy=ReadOnlyPolicy()).poll()
     scoped = compile_source("r", {"server": "", "tool": "ListMcpResourcesTool", "input": {"server": "docs"}})
     denied = ReadOnlyPolicy(deny=("exact:docs/ListMcpResourcesTool",))
-    with pytest.raises(WatchSpecError, match="not a read"):
+    with pytest.raises(WatchSpecError, match="not a known read"):
         Watcher([scoped], client=client, strict=True, policy=denied).poll()
     reader = compile_source("r", {"resource": {"server": "docs", "uri": "file:///a"}})
-    with pytest.raises(WatchSpecError, match="not a read"):
+    with pytest.raises(WatchSpecError, match="not a known read"):
         Watcher([reader], client=client, policy=ReadOnlyPolicy(deny=("exact:docs/ReadMcpResourceTool",))).poll()
     assert client.calls == []
     Watcher([scoped], client=client, strict=True, policy=ReadOnlyPolicy()).poll()
@@ -811,7 +821,7 @@ def test_mixed_tool_and_resource_specs_are_refused(spec: dict[str, object]) -> N
 def test_calls_resolve_in_the_source_profile_and_deny_applies_to_the_exact_server() -> None:
     client = FakeClient(lambda c: answer(), servers={"default/who": "exact:srv", "work/who": "exact:work-srv"})
     source = compile_source("s", {"server": "who", "tool": "whoami", "profile": "default"})
-    with pytest.raises(WatchSpecError, match="not a read"):
+    with pytest.raises(WatchSpecError, match="not a known read"):
         Watcher([source], client=client, policy=ReadOnlyPolicy(deny=("exact:srv/whoami",))).poll()
     assert client.calls == [] and client.resolved == [("who", "default")]
     work = compile_source("s", {"server": "who", "tool": "whoami", "profile": "work"})
@@ -976,16 +986,16 @@ def test_failures_reset_only_after_the_answer_was_processed() -> None:
 
 def test_an_unreadable_foreach_item_does_not_cost_the_others_their_events() -> None:
     def handler(call: Call) -> str:
-        if call.tool == "rooms":
+        if call.tool == "list_rooms":
             return json.dumps([{"room": "r1"}, {"room": "r2"}])
         return "{broken" if call.input["room"] == "r2" else answer({"id": f"{call.input['room']}:1"})
 
     source = compile_source("s", items_source(
-        setup=[{"as": "rooms", "many": True, "server": "tracker", "tool": "rooms", "extract": {"format": "json"}}],
+        setup=[{"as": "rooms", "many": True, "server": "tracker", "tool": "list_rooms", "extract": {"format": "json"}}],
         poll={"server": "tracker", "tool": "read", "foreach": "setup.rooms", "key": "{{item.room}}", "input": {"room": "{{item.room}}"}}))
     w = Watcher([source], client=FakeClient(handler), since=0)
     assert [e.id for e in w.poll()] == ["r1:1"]
-    streams = json.loads(json.dumps(w.state))["sources"]["s"]["streams"]
+    streams = keyed(json.loads(json.dumps(w.state))["sources"], "s")["streams"]
     assert streams["item:r1"]["polled"] and "item:r2" not in streams
 
 
@@ -1004,7 +1014,8 @@ def test_once_reports_healthy_sources_when_another_fails_its_only_try(tmp_path: 
     code, out, err = run_it(built, FakeClient(handler))
     assert code == EXIT_OK and [e["source"] for e in json.loads(out)] == ["good"] and "saved state unchanged: bad" in err
     saved = json.loads(state.read_text())
-    assert saved["seen"]["good"] == {"7": saved["seen"]["good"]["7"]} and "bad" not in saved.get("seen", {})
+    good_seen = keyed(saved["seen"], "good")
+    assert list(good_seen) == ["7"] and not [k for k in saved.get("seen", {}) if k.split("@")[0] == "bad"]
 
 
 def test_a_reply_posted_while_the_watch_starts_is_read_at_first_sight() -> None:
@@ -1055,6 +1066,7 @@ def test_python_watch_uses_the_text_default_id() -> None:
 
 
 def test_calendar_recipe_range_follows_days_and_start_changes_are_edits() -> None:
+    write_config({"read_only": {"allow": ["outlook_calendar_search"]}})  # as the recipe file says
     sent: list[dict[str, object]] = []
     start = {"value": "2027-01-15T10:00:00"}
 
@@ -1096,15 +1108,15 @@ def test_python_watch_applies_the_configured_read_only_rules() -> None:
         Watcher([compile_source("x", items_source())], client=client).poll()
     assert client.calls == []
     assert list(watch("tracker", "list_items", extract={"items": "items"}, once=True, client=client,
-                      policy=ReadOnlyPolicy(enabled=False))) == [[]]
+                      policy=ReadOnlyPolicy(allow=("list_items",)))) == [[]]
 
 
 def test_tools_are_checked_and_dispatched_under_their_canonical_offered_name() -> None:
     client = FakeClient(lambda c: answer(), tools=["chat_read"])
     source = compile_source("x", {"server": "tracker", "tool": "chat.read"})
-    with pytest.raises(WatchSpecError, match="chat_read on full:tracker is not a read"):
+    with pytest.raises(WatchSpecError, match="chat_read on full:tracker is not a known read"):
         Watcher([source], client=client, policy=ReadOnlyPolicy(deny=("full:tracker/chat_read",))).poll()
-    Watcher([source], client=client, policy=ReadOnlyPolicy(enabled=False)).poll()
+    Watcher([source], client=client, policy=ReadOnlyPolicy(allow=("chat_read",))).poll()
     assert client.calls[-1][0].tool == "chat_read"
     logs: list[str] = []
     missing = compile_source("x", {"server": "tracker", "tool": "list_gone"})
@@ -1268,8 +1280,8 @@ def test_fanout_reads_stay_owed_until_they_succeed_and_failures_count() -> None:
     logs: list[str] = []
     w = Watcher([source], client=client, clock=clock, say=logs.append)
     w.floor["items"] = "100"
-    assert [e.id for e in w.poll()] == ["p"] and "fanout read failed (1/3): boom" in logs[-1]
-    assert w.poll([source]) == [] and "fanout read failed (2/3): boom" in logs[-1]
+    assert [e.id for e in w.poll()] == ["p"] and "partial read failed (1/3): boom" in logs[-1]
+    assert w.poll([source]) == [] and "partial read failed (2/3): boom" in logs[-1]
     replies["mode"] = "limit"
     assert w.poll([source]) == [] and w.next_due() >= clock.now + 60
     replies["mode"] = "ok"
@@ -1317,8 +1329,153 @@ def test_jira_recipes_use_the_selected_site_for_queries_and_links() -> None:
                             filters=Filters(initial=True))
         events = Watcher(built.sources, client=FakeClient(handler)).poll()
         assert events and all(str(e["permalink"]).startswith("https://two.example.net/browse/K-1") for e in events), recipe
+        assert all(e["issue_key"] == "K-1" and e["key"] == "K-1:9" for e in events if e["kind"] == "jira-comment")
         assert {c.input.get("cloudId") for c in sent if c.tool != "getAccessibleAtlassianResources"} == {"c-2"}
     built = build_watch(recipe="jira-issues", recipe_file=str(RECIPES / "jira.json"), params={"cloud_id": "c-9"})
     logs: list[str] = []
     Watcher(built.sources, client=FakeClient(handler), say=logs.append).poll()
     assert "no accessible Atlassian site has cloud_id c-9" in logs[-1]
+
+
+# --- Review round 3 -------------------------------------------------------------------------------------------------
+
+
+def test_an_owed_fanout_read_survives_a_missing_child_tool() -> None:
+    clock = Clock(100.0)
+
+    def handler(call: Call) -> str:
+        if call.tool == "list_items":  # incremental: the parent is listed once
+            return answer({"id": "p", "ts": "101", "replies": 1}) if not call.input.get("after") else answer()
+        return json.dumps({"items": [{"rid": "r1", "ts": "102"}]})
+
+    spec = fanout_spec()
+    spec["input"] = {"after": "{{cursor}}"}
+    source = compile_source("items", spec)
+    client = FakeClient(handler, tools=["list_items"])  # read_replies is missing for one poll
+    logs: list[str] = []
+    w = Watcher([source], client=client, clock=clock, say=logs.append)
+    w.floor["items"] = "100"
+    assert [e.id for e in w.poll()] == ["p"] and "partial read failed (1/3)" in logs[-1] and "read_replies" in logs[-1]
+    parents = keyed(json.loads(json.dumps(w.state))["sources"], "items")["parents"]
+    assert parents["p"]["pending"]["trigger"] == "1"
+    client.offered.append(FakeSpec("read_replies"))
+    (event,) = w.poll([source])
+    assert event.id == "r1" and w._runtime["items"].failures == 0
+
+
+def test_a_failed_foreach_item_counts_and_a_rate_limit_backs_off_while_siblings_report() -> None:
+    clock = Clock(0.0)
+    mode = {"r2": "limit"}
+
+    def handler(call: Call) -> str | ToolFailed:
+        if call.tool == "list_rooms":
+            return json.dumps([{"room": "r1"}, {"room": "r2"}])
+        room = str(call.input["room"])
+        if room == "r2" and mode["r2"] == "limit":
+            return ToolFailed(call, "HTTP 429 Too Many Requests")
+        if room == "r2" and mode["r2"] == "broken":
+            return "{broken"
+        return answer({"id": f"{room}:{clock.now}"})
+
+    source = compile_source("s", items_source(
+        setup=[{"as": "rooms", "many": True, "server": "tracker", "tool": "list_rooms", "extract": {"format": "json"}}],
+        poll={"server": "tracker", "tool": "read", "foreach": "setup.rooms", "key": "{{item.room}}", "input": {"room": "{{item.room}}"}}))
+    logs: list[str] = []
+    w = Watcher([source], client=FakeClient(handler), clock=clock, since=0, say=logs.append, max_failures=2)
+    assert [e.id for e in w.poll()] == ["r1:0.0"]  # the healthy room reports
+    assert w.backoff == 60.0 and w.next_due() == 60.0 and "rate limited (1/10)" in logs[-1]
+    clock.now = 60
+    mode["r2"] = "broken"
+    assert [e.id for e in w.poll([source])] == ["r1:60"]
+    assert "partial read failed (1/2): cannot extract" in logs[-1]
+    clock.now = 120
+    with pytest.raises(WatchFailed, match="2 failed reads in a row") as failure:
+        w.poll([source])
+    assert [e.id for e in failure.value.events] == ["r1:120"]  # still delivered
+    mode["r2"] = "ok"
+    w2 = Watcher([source], client=FakeClient(handler), clock=clock, since=0, max_failures=2)
+    w2.poll()
+    assert w2._runtime["s"].failures == 0 and w2._runtime["s"].rate_limits == 0
+
+
+class RoutedClient(FakeClient):
+    """Resolves keys as one Claude Code profile would: its own exact server names and profile folder."""
+
+    def __init__(self, handler: Callable[[Call], str | ToolFailed], exact: str, folder: str):
+        super().__init__(handler)
+        self.exact, self.folder = exact, folder
+
+    def resolve(self, key: str, *, profile: str | None = None) -> FakeEntry:
+        self.resolved.append((key, profile))
+        return FakeEntry(self.exact, FakeProfile(self.folder), self.offered)
+
+
+def test_state_and_event_ids_are_bound_to_the_resolved_route() -> None:
+    source = compile_source("items", items_source())
+    home = RoutedClient(lambda c: answer({"id": 1}), "plugin:tracker:tracker", "/profiles/home")
+    work = RoutedClient(lambda c: answer({"id": 1}), "plugin:tracker:tracker", "/profiles/work")
+    first = Watcher([source], client=home, since=0)
+    (a,) = first.poll()
+    second = Watcher([source], client=work, since=0)
+    second.load_state(first.snapshot())  # the same state file, but default_profile now routes to another folder
+    (b,) = second.poll()  # not suppressed by the other route's seen ids
+    assert a.id == b.id == "1" and a.event_id != b.event_id
+    keys = list(json.loads(json.dumps(second.state))["sources"])
+    assert len(keys) == 2 and all(k.startswith("items@") for k in keys)
+    third = Watcher([source], client=RoutedClient(lambda c: answer({"id": 1}), "plugin:tracker:tracker", "/profiles/home"),
+                    since=0)
+    third.load_state(second.snapshot())
+    assert third.poll() == []  # back on the first route: its own state still applies
+    other_server = RoutedClient(lambda c: answer({"id": 1}), "tracker", "/profiles/home")
+    fourth = Watcher([source], client=other_server, since=0)
+    fourth.load_state(third.snapshot())
+    assert [e.id for e in fourth.poll()] == ["1"]  # another exact server in the same folder is another route
+
+
+def test_python_once_raises_on_an_outage_but_not_on_a_quiet_or_partial_poll() -> None:
+    down = FakeClient(lambda c: ToolFailed(c, "server down"))
+    with pytest.raises(WatchError, match="every source failed"):
+        list(watch("tracker", "list_items", extract={"items": "items"}, once=True, client=down))
+    assert list(watch("tracker", "list_items", extract={"items": "items"}, once=True, client=FakeClient(lambda c: answer()))) == [[]]
+    from claude_mcp_call.config import parse_config
+
+    config = parse_config({"watches": {"g": {"sources": {"ok": items_source(), "bad": items_source(tool="list_bad")}}}})
+
+    def handler(call: Call) -> str | ToolFailed:
+        return ToolFailed(call, "down") if call.tool == "list_bad" else answer({"id": 3})
+
+    (batch,) = list(watch(name="g", once=True, since=0, config=config, client=FakeClient(handler)))
+    assert [e.source for e in batch] == ["ok"]
+
+
+def test_comment_events_keep_the_record_key_and_name_the_issue() -> None:
+    sites = json.dumps([{"id": "c-1", "url": "https://one.example.net"}])
+
+    def handler(call: Call) -> str:
+        if call.tool == "getAccessibleAtlassianResources":
+            return sites
+        if call.tool == "getJiraIssue":
+            return json.dumps({"fields": {"comment": {"comments": [{"id": "9", "body": "hi", "author": {"displayName": "A"}},
+                                                                  {"id": "10", "body": "yo", "author": {"displayName": "B"}}]}}})
+        return json.dumps({"data": {"issues": [{"key": "K-1", "fields": {"summary": "s", "updated": "u"}}]}})
+
+    built = build_watch(recipe="jira-comments", recipe_file=str(RECIPES / "jira.json"), filters=Filters(initial=True))
+    comments = [e for e in Watcher(built.sources, client=FakeClient(handler)).poll() if e["kind"] == "jira-comment"]
+    assert [(e["issue_key"], e["key"]) for e in comments] == [("K-1", "K-1:9"), ("K-1", "K-1:10")]
+    with pytest.raises(WatchSpecError, match="emit cannot set key"):
+        compile_source("x", {**items_source(), "emit": {"key": "{{id}}"}})
+    with pytest.raises(WatchSpecError, match=r"fanout\.emit cannot set source"):
+        compile_source("x", fanout_spec(emit={"source": "x"}))
+
+
+def test_a_source_folder_install_reports_its_version(tmp_path: Path) -> None:
+    """Homebrew installs the package as a folder with a VERSION file and no distribution metadata."""
+    import shutil
+    import sys
+
+    shutil.copytree(ROOT / "src" / "claude_mcp_call", tmp_path / "claude_mcp_call")
+    (tmp_path / "claude_mcp_call" / "VERSION").write_text("9.8.7\n")
+    done = subprocess.run([sys.executable, "-S", "-P", "-m", "claude_mcp_call", "--version"], cwd=tmp_path,
+                          env={"PYTHONPATH": str(tmp_path), "PATH": "/usr/bin:/bin"}, capture_output=True, text=True,
+                          check=False)
+    assert done.stdout.strip() == "claude-mcp-call 9.8.7", done.stderr

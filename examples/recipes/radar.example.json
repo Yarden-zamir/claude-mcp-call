@@ -1,5 +1,12 @@
 {
-  "$comment": "Copy watches.radar into ~/.config/claude-mcp-call/config.json, then: cmcp watch radar --once --exit-nonzero-on-changes (or --follow --webhook ...). Each source runs a recipe; the first --once run records a baseline. Profiles: give a source \"profile\": \"work\" to read it from ~/.claude-work.",
+  "$comment": "Copy read_only and watches.radar into ~/.config/claude-mcp-call/config.json, then: cmcp watch radar --once --exit-nonzero-on-changes (or --follow --webhook ...). Each source runs a recipe; the first --once run records a baseline. Profiles: give a source \"profile\": \"work\" to read it from ~/.claude-work.",
+  "read_only": {
+    "allow": [
+      "outlook_email_search",
+      "outlook_calendar_search",
+      "chat_message_search"
+    ]
+  },
   "watches": {
     "radar": {
       "interval": 60,
