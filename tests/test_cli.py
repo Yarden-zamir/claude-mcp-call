@@ -80,7 +80,30 @@ def test_ls_and_tools(home: Path) -> None:
                       "read_only_verdict": "allowed: read-only name 'whoami'"}]
     builtins = [line.split("\t")[0] for line in cmcp("--builtin", "WebFetch", "tools", "builtin").out.splitlines()]
     assert builtins == ["ListMcpResourcesTool", "ReadMcpResourceTool", "WebFetch"]
+    params_piped = cmcp("tools", "echo", "--params", "--search", "WHOAMI")
+    assert params_piped.code == 0 and params_piped.out.startswith("whoami(text?: string)\t")
+    params_tty = cmcp("tools", "echo", "--params", "--read-only", tty=True)
+    assert params_tty.code == 0 and "whoami(text?: string)\n  " in params_tty.out
+    assert "blocked by --read-only" in params_tty.err
     assert cmcp("tools", "ghost").code == 1
+
+
+def test_tool_signature_formatting() -> None:
+    from claude_mcp_call.engine import ToolSpec
+
+    empty = ToolSpec(server="s", name="ping", wire_name="mcp__s__ping", description="", input_schema={"type": "object"})
+    assert cli._tool_signature(empty) == "ping()"
+    rich = ToolSpec(server="s", name="navigate", wire_name="mcp__s__navigate", description="", input_schema={
+        "type": "object",
+        "required": ["url", "tabId"],
+        "properties": {
+            "tabId": {"type": "integer"},
+            "url": {"type": "string"},
+            "mode": {"type": "string", "enum": ["fast", "full"]},
+            "tags": {"type": "array", "items": {"type": "string"}},
+        },
+    })
+    assert cli._tool_signature(rich) == 'navigate(url: string, tabId: integer, mode?: "fast" | "full", tags?: array of string)'
 
 
 def test_help(home: Path) -> None:

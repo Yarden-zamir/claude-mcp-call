@@ -505,9 +505,19 @@ def cmd_ls(ctx: Context, ns: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _tool_signature(spec: ToolSpec) -> str:
+    """Compact `tool(req: type, opt?: type)` signature for 1-call schema discovery."""
+    props = properties(spec.input_schema)
+    req, opt = param_order(spec.input_schema)
+    req_set = set(req)
+    parts = [f"{name}{'' if name in req_set else '?'}: {describe_type(props.get(name, {}))}" for name in (*req, *opt)]
+    return f"{spec.name}({', '.join(parts)})"
+
+
 def _tools_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("server", help="alias, slug or name (`builtin` for the enabled built-ins)")
     p.add_argument("--search", metavar="TEXT", help="only tools whose name or description contains TEXT")
+    p.add_argument("--params", action="store_true", help="include compact parameter signatures (req: type, opt?: type)")
 
 
 @command("tools", "a server's tools (with --read-only: exactly the ones read-only mode permits)", _tools_args)
@@ -528,12 +538,20 @@ def cmd_tools(ctx: Context, ns: argparse.Namespace) -> int:
         return EXIT_OK
     if not ctx.tty:
         for s in shown:
-            ctx.print(f"{s.name}\t{_summary(s.description, 200)}")
+            head = _tool_signature(s) if ns.params else s.name
+            ctx.print(f"{head}\t{_summary(s.description, 200)}")
         return EXIT_OK
     width = shutil.get_terminal_size((120, 20)).columns
-    names = max((len(s.name) for s in shown), default=0)
-    for s in shown:
-        ctx.print(f"{s.name.ljust(names)}  {_summary(s.description, max(20, width - names - 3))}")
+    if ns.params:
+        for s in shown:
+            ctx.print(_tool_signature(s))
+            summary = _summary(s.description, max(20, width - 3))
+            if summary:
+                ctx.print(f"  {summary}")
+    else:
+        names = max((len(s.name) for s in shown), default=0)
+        for s in shown:
+            ctx.print(f"{s.name.ljust(names)}  {_summary(s.description, max(20, width - names - 3))}")
     if policy.enabled and blocked:
         ctx.note(f"\n{len(blocked)} tool(s) blocked by --read-only: {', '.join(blocked)}")
     if not shown:

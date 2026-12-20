@@ -33,7 +33,7 @@ Installs two identical commands: `cmcp` and `claude-mcp-call`. The Homebrew comm
 
 ```sh
 cmcp ls                                          # servers of every profile: slug, status, tools, fixes
-cmcp tools chat [--search TEXT] [--read-only]    # tools; --read-only shows exactly what read-only mode permits
+cmcp tools chat [--search TEXT] [--params] [--read-only] # tools (--params adds compact signatures)
 cmcp help chat read_channel                      # parameters: types, required, enums, defaults
 cmcp chat read_channel channel_id=C123 limit=10  # call: values typed from the live JSON schema
 cmcp chat post_message channel_id=C1 text=@msg.txt blocks:='[{"type": "divider"}]'
