@@ -208,6 +208,32 @@ def test_slow_worker_never_blocks_fast_client(fake_claude: tuple[str, ...], sock
         fast.close()
 
 
+def test_chrome_pool_stays_single_worker(fake_claude: tuple[str, ...], sock: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CMCP_BURST_AFTER", "0.2")
+    first, second = client(fake_claude, chrome=True), client(fake_claude, chrome=True)
+    try:
+        first["echo"].echo()  # warm: one chrome worker
+        assert len(pool_workers(first.status())) == 1
+        outcome: dict[str, object] = {}
+
+        def run_slow() -> None:
+            outcome["answer"] = first["echo"].sleep(seconds=1.5)
+
+        thread = threading.Thread(target=run_slow)
+        thread.start()
+        wait_until(lambda: any(w["busy"] for w in pool_workers(second.status())))
+        assert second["echo"].echo(text="after") == '{"text": "after"}'
+        thread.join()
+        assert outcome["answer"] == '{"seconds": 1.5}'
+        status = second.status()
+        pools = status["pools"]
+        assert isinstance(pools, list) and len(pools) == 1
+        assert pools[0]["spawned"] == 1 and len(pools[0]["workers"]) == 1
+    finally:
+        first.close()
+        second.close()
+
+
 def test_call_each_runs_in_one_turn_on_one_worker(fake_claude: tuple[str, ...], sock: Path) -> None:
     with client(fake_claude) as c:
         c["echo"].echo()

@@ -86,6 +86,30 @@ def test_clear_after_turns_and_payload(fake_claude: tuple[str, ...], profile: Pa
         assert worker.conversation.message_counts[-1] == 2  # user + trailing system message: the baseline
 
 
+def test_chrome_worker_disables_auto_clear_by_default(fake_claude: tuple[str, ...], profile: Path) -> None:
+    with Worker(claude=fake_claude, config_dir=profile, chrome=True, timeout=20) as worker:
+        assert worker.clear_after_turns == 0 and worker.clear_after_bytes == 0
+        baseline_clears = worker.clears
+        for _ in range(5):
+            worker.call("echo", "echo", {"t": 1})
+        worker.call("echo", "big")  # 60 KB > 50 KB must not trigger /clear on chrome
+        assert worker.clears == baseline_clears
+        assert worker.clear() >= 0  # manual clear still works
+        assert worker.clears == baseline_clears + 1
+
+    # Explicit thresholds still work when requested on a chrome worker, and 0 disables auto-clear on non-chrome.
+    with Worker(claude=fake_claude, config_dir=profile, chrome=True, clear_after_turns=2, timeout=20) as worker:
+        baseline = worker.clears
+        worker.call("echo", "echo")
+        worker.call("echo", "echo")
+        assert worker.clears == baseline + 1
+
+    with Worker(claude=fake_claude, config_dir=profile, clear_after_turns=0, clear_after_bytes=0, timeout=20) as worker:
+        baseline = worker.clears
+        worker.call("echo", "big")
+        assert worker.clears == baseline
+
+
 def test_manual_clear_resets_history(worker: Worker) -> None:
     worker.ping()
     baseline = worker.conversation.message_counts[-1]

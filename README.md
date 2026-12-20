@@ -361,7 +361,9 @@ was in flight raises `DaemonError`, because it may have run).
 - Workers are pooled per profile and mode (`chrome`, `cwd`, `builtin_tools`, `deny`, `mcp_config`). Each pool
   keeps one warm worker. When every worker of a pool stayed busy for 0.5 s, it starts another, up to 3. Extra
   workers exit after 90 s idle, the last one after 5 min; the daemon exits after 10 min with no worker and no
-  connection. A pool's worker timeouts come from the client that created it.
+  connection. `--chrome` pools stay pinned to a single worker with auto-`/clear` turned off, so Chrome's MCP tab
+  group stays attached across calls and screenshots until the worker goes idle. A pool's worker timeouts come from
+  the client that created it.
 - Servers a worker reports `failed` or `needs-auth` are denied for 15 min in workers of the same profile and mode
   started later, so they boot without waiting on dead endpoints; calls to them keep failing with the login or
   inspect command. After those 15 min, the next call to such a server checks it again on a new worker.

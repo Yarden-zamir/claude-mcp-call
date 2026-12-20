@@ -1018,7 +1018,7 @@ class Worker:
     def __init__(self, *, config_dir: str | os.PathLike[str] | None = None, cwd: str | os.PathLike[str] | None = None,
                  chrome: bool = False, builtin_tools: Sequence[str] = (), deny: Sequence[str] = (),
                  mcp_config: Sequence[str] = (), timeout: float = 120.0, connect_timeout: float = 30.0,
-                 clear_after_turns: int = CLEAR_AFTER_TURNS, clear_after_bytes: int = CLEAR_AFTER_BYTES,
+                 clear_after_turns: int | None = None, clear_after_bytes: int | None = None,
                  claude: Sequence[str] = ("claude",), env: Mapping[str, str] | None = None):
         # Resolve against the caller's folder now: the child runs in another cwd.
         self.config_dir = Path(config_dir).expanduser().resolve() if config_dir else None
@@ -1029,8 +1029,10 @@ class Worker:
         self.mcp_config = tuple(absolute_config_arg(p) for p in mcp_config)
         self.timeout = timeout
         self.connect_timeout = connect_timeout
-        self.clear_after_turns = clear_after_turns
-        self.clear_after_bytes = clear_after_bytes
+        # Stateful browser workers (`--chrome`) keep MCP tab groups tied to one Claude Code session;
+        # `/clear` resets that session and orphans open tabs, so auto-clear defaults to off (0) for chrome.
+        self.clear_after_turns = (0 if chrome else CLEAR_AFTER_TURNS) if clear_after_turns is None else clear_after_turns
+        self.clear_after_bytes = (0 if chrome else CLEAR_AFTER_BYTES) if clear_after_bytes is None else clear_after_bytes
         self.claude = tuple(claude)
         self._base_env = env
         self.state = WorkerState.NEW
@@ -1521,7 +1523,8 @@ class Worker:
         self.state = state
 
     def _maybe_clear(self) -> None:
-        if self.turns_since_clear >= self.clear_after_turns or self.bytes_since_clear > self.clear_after_bytes:
+        if ((self.clear_after_turns > 0 and self.turns_since_clear >= self.clear_after_turns)
+                or (self.clear_after_bytes > 0 and self.bytes_since_clear > self.clear_after_bytes)):
             self._clear()
 
     def clear(self) -> float:

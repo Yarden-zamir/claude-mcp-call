@@ -564,7 +564,9 @@ class Pool:
                     if self._failures > failures and not fits and self._last_error is not None:
                         raise _fresh(self._last_error)
                     waited = time.monotonic() - started
-                    room = self.settings.max_workers - len(self._slots)
+                    # `--chrome` tab groups belong to one Claude Code session, so chrome pools stay single-worker.
+                    max_workers = 1 if self.mode.chrome else self.settings.max_workers
+                    room = max_workers - len(self._slots)
                     if not fits:
                         for slot in [s for s in live if s.worker is not None and not s.busy]:
                             if room > 0:
