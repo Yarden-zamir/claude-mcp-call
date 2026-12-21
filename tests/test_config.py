@@ -83,7 +83,10 @@ def test_discover_profiles(tmp_path: Path) -> None:
     creds = tmp_path / ".claude-creds"
     creds.mkdir()
     (creds / ".credentials.json").write_text("{}")
-    (tmp_path / ".claude-empty").mkdir()  # no settings, no credentials: skipped
+    dedicated = tmp_path / ".claude-cmcp"
+    dedicated.mkdir()
+    (dedicated / ".claude.json").write_text("{}")  # macOS Keychain login / `claude mcp add --scope user` writes only .claude.json
+    (tmp_path / ".claude-empty").mkdir()  # no settings, no credentials, no .claude.json: skipped
     env_dir = tmp_path / "elsewhere"
     env_dir.mkdir()
     lab = tmp_path / "lab"
@@ -93,6 +96,7 @@ def test_discover_profiles(tmp_path: Path) -> None:
     by_name = {p.name: (p.path, p.source) for p in profiles}
     assert by_name == {
         "default": ((tmp_path / ".claude").resolve(), "default"),
+        "cmcp": (dedicated.resolve(), "glob"),
         "creds": (creds.resolve(), "glob"),
         "elsewhere": (env_dir.resolve(), "env"),
         "lab": (lab.resolve(), "config"),

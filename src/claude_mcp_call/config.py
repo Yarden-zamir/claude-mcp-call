@@ -179,8 +179,8 @@ def _profile_name(path: Path) -> str:
 
 def discover_profiles(config: Config | None = None, env: Mapping[str, str] | None = None,
                       home: Path | None = None) -> list[Profile]:
-    """Claude Code profiles: `~/.claude`, every `~/.claude-*` folder with settings.json or .credentials.json,
-    `$CLAUDE_CONFIG_DIR`, and the profiles in the config (which win on a name clash)."""
+    """Claude Code profiles: `~/.claude`, every `~/.claude-*` folder with `settings.json`, `.credentials.json` or
+    `.claude.json`, `$CLAUDE_CONFIG_DIR`, and the profiles in the config (which win on a name clash)."""
     source = os.environ if env is None else env
     root = home or Path.home()
     found: dict[str, Profile] = {}
@@ -203,7 +203,9 @@ def discover_profiles(config: Config | None = None, env: Mapping[str, str] | Non
     if default.is_dir():
         add(DEFAULT_PROFILE, default, "default")
     for candidate in sorted(root.glob(".claude-*")):
-        if candidate.is_dir() and ((candidate / "settings.json").is_file() or (candidate / ".credentials.json").is_file()):
+        if candidate.is_dir() and any(
+            (candidate / marker).is_file() for marker in ("settings.json", ".credentials.json", ".claude.json")
+        ):
             add(_profile_name(candidate), candidate, "glob")
     env_dir = source.get("CLAUDE_CONFIG_DIR")
     if env_dir and Path(env_dir).expanduser().is_dir():
