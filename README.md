@@ -1,17 +1,20 @@
 # claude-mcp-call
 
-Call tools of MCP servers, claude.ai connectors, MCP resources and Claude Code built-ins from scripts, through
-Claude Code, with no model call and no tokens.
+Call tools of MCP servers, `claude.ai` connectors, MCP resources and Claude Code built-ins from scripts or agents,
+through Claude Code, with no model call and no tokens.
 
-It uses the connections Claude Code already has: plugins, `claude mcp add` servers and claude.ai connectors with
-their logins. It never reads Claude Code credentials; it only drives the `claude` CLI.
+Run it with its own separate Claude Code profile (`CLAUDE_CONFIG_DIR=~/.claude-cmcp`) alongside your regular Claude
+Code (`~/.claude`), so you can connect Slack, Microsoft 365, Jira and other MCP servers without loading duplicate
+tool schemas into your interactive sessions. You can also reuse an existing `~/.claude` login. It never reads
+Claude Code credentials; it only drives the `claude` CLI.
 
-Four ways in, one warm shared daemon behind them:
+Five ways in, one warm shared daemon behind them:
 
 | You want to | Use |
 |---|---|
 | Call a tool or read a resource from a shell | `cmcp <server> <tool> key=value ...` |
-| Give another agent (Codex, Gemini, Cursor, T3 Code) Claude Code's servers | `cmcp mcp --read-only` |
+| Let any agent use a connection without MCP schema bloat | Copy a minimal skill from [`examples/skills/`](examples/skills) |
+| Give another agent (Codex, Gemini, Cursor, T3 Code) MCP tools | `cmcp mcp --read-only` |
 | Wait for a reply, a reaction, a mail or a status change, with no model | `cmcp watch ...` |
 | Do any of that from Python | `Client`, `watch()` |
 
@@ -19,15 +22,119 @@ Four ways in, one warm shared daemon behind them:
 
 ## Install
 
+Requires **Python 3.15+** and **[Claude Code](https://code.claude.com)** on `PATH`. Zero Python dependencies.
+
 ```sh
-brew install yarden-zamir/tap/claude-mcp-call        # or:
+# macOS / Linux (Homebrew, installs python@3.15 if needed):
+brew install yarden-zamir/tap/claude-mcp-call
+
+# Or with uv:
 uv tool install git+https://github.com/Yarden-zamir/claude-mcp-call
 ```
 
-Requires Python 3.15+ and [Claude Code](https://code.claude.com) on `PATH`, logged in. Zero Python dependencies.
-Installs two identical commands: `cmcp` and `claude-mcp-call`. The Homebrew commands run Python with `-P`, so a
+Installs two identical commands: `cmcp` and `claude-mcp-call`. The Homebrew wrappers run Python with `-P`, so a
 `claude_mcp_call.py` in the current folder never replaces the package. Homebrew also installs the example recipes
-(`$(brew --prefix)/share/claude-mcp-call/recipes`) and points `@recipe` lookups at them.
+(`$(brew --prefix)/share/claude-mcp-call/recipes`) and example agent skills
+(`$(brew --prefix)/share/claude-mcp-call/skills`) and points `@recipe` lookups at the recipes folder.
+
+## Setup and authentication
+
+### Recommended: dedicated profile alongside regular Claude Code (no doubles)
+
+If you also use Claude Code interactively, keep `cmcp`'s connections in a separate `CLAUDE_CONFIG_DIR` (for
+example `~/.claude-cmcp`) instead of `~/.claude`. Plugins and `claude mcp add --scope user` servers then live only
+in `~/.claude-cmcp`, so your regular `claude` sessions stay clean and never load duplicate MCP tools alongside your
+`cmcp` skills.
+
+1. **Sign in to Claude Code in a separate config folder.** Claude Code requires an Anthropic login to start, while
+   `cmcp` routes every turn to a local loopback stub and spends `$0` tokens:
+
+   ```sh
+   CLAUDE_CONFIG_DIR=~/.claude-cmcp claude auth login
+   ```
+
+   Optional shell alias so adding servers or refreshing OAuth takes one command:
+
+   ```sh
+   alias claude-cmcp='CLAUDE_CONFIG_DIR=~/.claude-cmcp claude'
+   ```
+
+2. **Connect MCP servers, plugins or `claude.ai` connectors in that profile.** Pass `--scope user` so `claude mcp
+   add` saves into `~/.claude-cmcp/.claude.json` instead of the current folder:
+
+   ```sh
+   # Remote HTTP or local stdio MCP servers (stored only in ~/.claude-cmcp):
+   CLAUDE_CONFIG_DIR=~/.claude-cmcp claude mcp add --scope user --transport http atlassian https://mcp.atlassian.com/v1/mcp
+   CLAUDE_CONFIG_DIR=~/.claude-cmcp claude mcp add --scope user my-server -- my-command --flag
+
+   # Claude Code plugins (stored only in ~/.claude-cmcp):
+   CLAUDE_CONFIG_DIR=~/.claude-cmcp claude plugin install slack
+
+   # Complete OAuth for remote servers or connectors (add --no-browser over SSH):
+   CLAUDE_CONFIG_DIR=~/.claude-cmcp claude mcp login atlassian
+   ```
+
+   For `claude.ai` connectors (Microsoft 365, Gmail, Google Drive, etc.), enable them in
+   [claude.ai](https://claude.ai) settings for the account signed into `~/.claude-cmcp`, then run
+   `CLAUDE_CONFIG_DIR=~/.claude-cmcp claude mcp login '<server name>'` if `cmcp ls` reports `needs-auth`.
+
+3. **Make `cmcp` use that profile by default** in `~/.config/claude-mcp-call/config.json`:
+
+   ```json
+   {
+     "default_profile": "cmcp",
+     "profiles": {
+       "cmcp": "~/.claude-cmcp"
+     }
+   }
+   ```
+
+   `cmcp` checks `default_profile` first, so calls to servers in `~/.claude-cmcp` answer immediately without
+   starting a `~/.claude` worker and without ambiguity errors.
+
+4. **Avoid doubles for account-level `claude.ai` connectors.** Plugins and `claude mcp add` servers stay isolated
+   to `~/.claude-cmcp`. Account-level `claude.ai` connectors follow your Anthropic login, so if `~/.claude` and
+   `~/.claude-cmcp` use the **same** account, those connectors also appear in regular Claude Code unless you deny
+   them in `~/.claude/settings.json`:
+
+   ```json
+   {
+     "deniedMcpServers": [
+       {"serverName": "claude.ai Microsoft 365"},
+       {"serverName": "claude.ai Slack"}
+     ]
+   }
+   ```
+
+   If `~/.claude-cmcp` uses a separate account (for example a work account at `~/.claude-work`), connectors never
+   overlap.
+
+5. **Reload the daemon and verify (no model call, `$0`):**
+
+   ```sh
+   cmcp daemon refresh        # reload after adding servers or logging in
+   cmcp doctor                # checks Python, claude, config, profiles, daemon and every server
+   cmcp ls                    # shows short slugs, profile, status, tool counts and exact login fixes
+   cmcp --verify              # proves zero model calls and $0 cost
+   ```
+
+### Alternative: reuse your existing `~/.claude` login
+
+If you already connect your servers in `~/.claude` and do not need a separate profile, skip the steps above and
+run `cmcp doctor` and `cmcp ls`. `cmcp` reads `~/.claude` automatically and discovers any `~/.claude-*` folder
+containing `settings.json`, `.credentials.json` or `.claude.json`.
+
+### Multiple profiles and re-authentication
+
+- **Multiple accounts (for example personal + work):** sign in with another folder (`CLAUDE_CONFIG_DIR=~/.claude-work
+  claude auth login`) and target it with `cmcp --profile work ...` (or set `"default_profile"` in `config.json`).
+- **Expired OAuth tokens:** `cmcp` never reads credentials directly and cannot run interactive OAuth. When a token
+  expires, `cmcp ls` (or the failing call) prints the exact `CLAUDE_CONFIG_DIR=... claude mcp login '<name>'`
+  command; run it, then run `cmcp daemon refresh`.
+- **Vendor-prefixed read tools under `--read-only`:** check `cmcp tools <slug> --read-only` after connecting a
+  server. If a real read tool is blocked (for example `outlook_email_search` on `microsoft-365`), add it to
+  `read_only.allow` in `~/.config/claude-mcp-call/config.json` (see
+  [Read-only mode](#read-only-mode-use-it-for-agents)).
 
 ## Command line
 
@@ -61,6 +168,69 @@ cmcp --verify [server tool ['{json}']]           # prove that no model runs (sam
 - Global options go anywhere on the line: `--profile NAME|DIR`, `--cwd DIR`, `--chrome`, `--builtin TOOLS`,
   `--deny SERVER`, `--mcp-config FILE`, `--read-only`, `--json`, `--save-images DIR`, `--no-daemon` (workers in this
   process), `--call-timeout`, `--connect-timeout`. `$CMCP_CLAUDE` names another `claude` command.
+
+## Agent skills (use connections without MCP bloat)
+
+Instead of loading 30–75 MCP tool schemas into every session, give your agent a minimal skill (`SKILL.md`, ~15–20
+lines) that calls `cmcp`. The skill loads only when triggered, works across Claude Code, Codex, Gemini, Cursor and
+any skill-aware harness, and lets the agent filter large outputs with `jq` or `rg` in the shell.
+
+### Ready-to-use skills
+
+[`examples/skills/`](examples/skills) ships minimal, copy-pasteable skills split per service:
+
+- [`cmcp`](examples/skills/cmcp/SKILL.md) — general `cmcp` CLI fallback (discovery, calls, resources, `WebFetch`, batch, proxy)
+- [`cmcp-slack`](examples/skills/cmcp-slack/SKILL.md) — Slack channels, threads, DMs, canvases, lists, files and `@slack-*` watches
+- [`cmcp-microsoft-365`](examples/skills/cmcp-microsoft-365/SKILL.md) — Outlook mail and calendar, Teams, SharePoint and `@m365-*` watches
+- [`cmcp-jira`](examples/skills/cmcp-jira/SKILL.md) — Atlassian / Jira issues, comments and `@jira-*` watches
+- [`cmcp-grafana`](examples/skills/cmcp-grafana/SKILL.md) — Grafana dashboards, logs, metrics, alerts and `@grafana-*` watches
+- [`cmcp-chrome`](examples/skills/cmcp-chrome/SKILL.md) — logged-in Chrome tabs, batch actions, screenshots and `@chrome-*` watches
+- [`cmcp-watch`](examples/skills/cmcp-watch/SKILL.md) — generic zero-LLM watches across any server or resource
+
+Install only the ones you want:
+
+```sh
+# Claude Code (from a checkout, or from $(brew --prefix)/share/claude-mcp-call/skills):
+cp -r examples/skills/cmcp-slack examples/skills/cmcp-jira ~/.claude/skills/
+
+# Shared multi-agent folder (Codex, Gemini, Pi, etc.):
+cp -r examples/skills/cmcp-slack examples/skills/cmcp-microsoft-365 ~/.agents/skills/
+```
+
+### Make a skill for any connection
+
+1. **Check the server slug and read-only tools:**
+
+   ```sh
+   cmcp ls
+   cmcp tools gmail --params --read-only
+   ```
+
+   Inspect the stderr summary (`N tool(s) blocked by --read-only: ...`). If a real read tool was blocked because of
+   a vendor prefix, add it to `read_only.allow` in `~/.config/claude-mcp-call/config.json`.
+
+2. **Write a minimal `SKILL.md`** (~15 lines). Do not paste tool schemas into the skill — tell the agent to run
+   `cmcp tools <slug> --params --read-only` once, state write and auth rules, and include only service-specific
+   gotchas:
+
+   ```markdown
+   ---
+   name: cmcp-gmail
+   description: "Read, search, draft or send Gmail messages and threads via the cmcp CLI. Prefer this over loading Gmail MCP tools directly into context."
+   license: MIT
+   ---
+
+   # cmcp-gmail
+
+   Call Gmail through `cmcp` using server slug `gmail` (check `cmcp ls`; pass `--profile <name>` if needed).
+
+   - **Discover once:** `cmcp tools gmail --params --read-only` lists read signatures (`search_threads`, `get_thread`, `get_message`, `list_drafts`, `list_labels`); drop `--read-only` only when asked to draft, label or send.
+   - **Read:** `cmcp --read-only gmail search_threads query='from:alice newer_than:7d'` or `get_thread threadId=<id>`.
+   - **Writes & auth:** create drafts or confirm before sending mail unless the user explicitly asked to send. On `needs-auth`, report the `claude mcp login ...` command from `cmcp ls` and stop.
+   ```
+
+3. **Place the folder** (`cmcp-gmail/SKILL.md`) in `~/.claude/skills/` or `~/.agents/skills/`. If the connection
+   lives in a non-default profile, add `--profile <name>` to the skill's commands.
 
 ## MCP proxy for other agents
 
@@ -419,8 +589,8 @@ with Worker() as w:                                   # one warm `claude -p` pro
 
 Optional config: `~/.config/claude-mcp-call/config.json` (`profiles`, `default_profile`, `aliases`, `deny`,
 `read_only`, `watches`, with `${ENV_VAR}` expansion; [`config.schema.json`](config.schema.json) describes it, add
-`"$schema"` for editor help). Profiles are discovered from `~/.claude`, `~/.claude-*`
-and `$CLAUDE_CONFIG_DIR`.
+`"$schema"` for editor help). Profiles are discovered from `~/.claude`, every `~/.claude-*` folder with
+`settings.json`, `.credentials.json` or `.claude.json`, and `$CLAUDE_CONFIG_DIR`.
 
 ## Prove that no model runs
 
