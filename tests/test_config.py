@@ -32,7 +32,7 @@ def test_full_config_with_interpolation(tmp_path: Path) -> None:
         "profiles": {"work": "${PROFILE_HOME}/.claude-work", "lab": {"path": "~/lab"}},
         "aliases": {"m365": "claude.ai Microsoft 365"},
         "deny": ["claude.ai ${DUP:-Slack}"],
-        "read_only": {"allow": ["*_preview"], "deny": ["*_send_*"]},
+        "read_only": {"allow": ["*_preview"], "deny": ["*_send_*"], "servers": ["mail"]},
         "watches": {"radar": {"tool": "read", "secret": "${MISSING_SECRET}"}},
     }))
     config = load_config(file, {"PROFILE_HOME": "/p"})
@@ -42,6 +42,7 @@ def test_full_config_with_interpolation(tmp_path: Path) -> None:
     assert config.aliases == {"m365": "claude.ai Microsoft 365"}
     assert config.deny == ("claude.ai Slack",)
     assert config.read_only_allow == ("*_preview",) and config.read_only_deny == ("*_send_*",)
+    assert config.read_only_servers == ("mail",)
     with pytest.raises(ConfigError, match=r"watches\.radar\.secret: environment variable MISSING_SECRET"):
         config.watch("radar", {})
     assert config.watch("radar", {"MISSING_SECRET": "s"}) == {"tool": "read", "secret": "s"}

@@ -119,7 +119,7 @@ class Context:
 
     def policy(self, enabled: bool | None = None) -> ReadOnlyPolicy:
         on = bool(self.args.read_only) if enabled is None else enabled
-        return ReadOnlyPolicy.from_config(self.config(), enabled=on) if on else ReadOnlyPolicy(enabled=False)
+        return ReadOnlyPolicy.from_config(self.config(), enabled=on)
 
     def close(self) -> None:
         if self._client is not None:
@@ -410,7 +410,7 @@ class Resolver:
         servers the policy denies. `complete=False` checks only the tool (before its input is known)."""
         verdict = policy.classify(spec.name, [key, server] if server else [])
         if not verdict:
-            raise ToolFailed(Call(key, spec.name, dict(input)), f"{spec.name} is blocked by --read-only ({verdict.reason})")
+            raise ToolFailed(Call(key, spec.name, dict(input)), f"{spec.name} is blocked by {policy.source} ({verdict.reason})")
         profile = str(self.entry(key).profile.path) if server else None
         if complete and not server and spec.name in RESOURCE_TOOLS:
             target = input.get("server")
@@ -419,10 +419,10 @@ class Resolver:
                 verdict = policy.classify(spec.name, [target, entry.name])
                 if not verdict:
                     raise ToolFailed(Call("", spec.name, dict(input)),
-                                     f"{spec.name} on {target} is blocked by --read-only ({verdict.reason})")
+                                     f"{spec.name} on {target} is blocked by {policy.source} ({verdict.reason})")
                 input = {**input, "server": entry.name}
                 profile = str(entry.profile.path)
-            elif policy.enabled:
+            elif policy.restricts:
                 raise ToolFailed(Call("", spec.name, dict(input)),
                                  f"{spec.name} needs a server input (server=<name>) in read-only mode, so the policy can "
                                  "check that server; `cmcp --read-only resources` lists server by server")
@@ -534,7 +534,7 @@ def cmd_tools(ctx: Context, ns: argparse.Namespace) -> int:
     if ctx.json:
         ctx.emit_json([{"name": s.name, "server": s.server, "wire_name": s.wire_name, "description": s.description,
                         "input_schema": dict(s.input_schema), "read_only": s.read_only,
-                        **({"read_only_verdict": verdicts[s.name].reason} if policy.enabled else {})} for s in shown])
+                        **({"read_only_verdict": verdicts[s.name].reason} if policy.covers([server, s.server]) else {})} for s in shown])
         return EXIT_OK
     if not ctx.tty:
         for s in shown:
@@ -552,8 +552,8 @@ def cmd_tools(ctx: Context, ns: argparse.Namespace) -> int:
         names = max((len(s.name) for s in shown), default=0)
         for s in shown:
             ctx.print(f"{s.name.ljust(names)}  {_summary(s.description, max(20, width - names - 3))}")
-    if policy.enabled and blocked:
-        ctx.note(f"\n{len(blocked)} tool(s) blocked by --read-only: {', '.join(blocked)}")
+    if blocked:
+        ctx.note(f"\n{len(blocked)} tool(s) blocked by {policy.source}: {', '.join(blocked)}")
     if not shown:
         ctx.note("no tools" + (f" matching {ns.search!r}" if ns.search else ""))
     return EXIT_OK
@@ -577,12 +577,14 @@ def cmd_help(ctx: Context, ns: argparse.Namespace) -> int:
         if server or ns.tool not in RESOURCE_SPECS:
             raise
         full, spec = resolver.target(server, ns.tool)  # no default profile to ask: the known spec
-    verdict = ctx.policy(enabled=True).classify(spec.name, [server, full] if server else [])
+    names = [server, full] if server else []
+    verdict = ctx.policy(enabled=True).classify(spec.name, names)
+    always = ctx.policy(enabled=False).covers(names)
     schema = spec.input_schema
     if ctx.json:
         ctx.emit_json({"name": spec.name, "server": spec.server, "wire_name": spec.wire_name, "description": spec.description,
                        "input_schema": dict(schema), "read_only": spec.read_only,
-                       "read_only_mode": {"allowed": verdict.allowed, "reason": verdict.reason}})
+                       "read_only_mode": {"allowed": verdict.allowed, "reason": verdict.reason, "always": always}})
         return EXIT_OK
     props = properties(schema)
     req, opt = param_order(schema)
@@ -606,7 +608,7 @@ def cmd_help(ctx: Context, ns: argparse.Namespace) -> int:
     else:
         ctx.print("Parameters: none")
     ctx.print()
-    ctx.print(f"Read-only mode: {'allowed' if verdict else 'blocked'} ({verdict.reason})")
+    ctx.print(f"Read-only mode{' (always on for this server)' if always else ''}: {'allowed' if verdict else 'blocked'} ({verdict.reason})")
     example = " ".join(f"{n}=..." for n in req)
     ctx.print(f"Example: cmcp {shlex.quote(ns.server)} {shlex.quote(spec.name)} {example}".rstrip())
     return EXIT_OK
@@ -619,7 +621,7 @@ def _resources_args(p: argparse.ArgumentParser) -> None:
 @command("resources", "MCP resources of one server or of all", _resources_args)
 def cmd_resources(ctx: Context, ns: argparse.Namespace) -> int:
     client = ctx.client()
-    if ns.server or not ctx.policy().enabled:
+    if ns.server or not ctx.policy().restricts:
         answer = _call(client, _resource_call(ctx, "ListMcpResourcesTool", ns.server, {}))
     else:
         # Read-only: list server by server, so a server whose resource listing is denied stays out.

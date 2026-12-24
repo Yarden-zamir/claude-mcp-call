@@ -61,6 +61,13 @@
           "items": {
             "type": "string"
           }
+        },
+        "servers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "servers that are always read-only, also without --read-only: aliases, slugs, names or globs"
         }
       }
     },

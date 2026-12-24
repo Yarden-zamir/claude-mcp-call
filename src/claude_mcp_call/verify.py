@@ -215,12 +215,12 @@ def verify(probe: Call | None = None, *, config_dir: str | os.PathLike[str] | No
                     raise VerifyFailed(f"probe server {name!r} has no tool {probe.tool!r} (tools: {names})")
                 tool = spec.name
                 if not (verdict := policy.classify(tool, [key, name])):  # the resolved identity, before it runs
-                    raise VerifyFailed(f"probe {name}/{tool} is blocked by --read-only ({verdict.reason})")
+                    raise VerifyFailed(f"probe {name}/{tool} is blocked by {policy.source} ({verdict.reason})")
                 probe = Call(name, tool, probe.input)
-                listing = "ListMcpResourcesTool skipped (blocked by --read-only)"
+                listing = f"ListMcpResourcesTool skipped (blocked by {policy.source})"
                 if policy.classify("ListMcpResourcesTool", [key, name]):
                     started = time.monotonic()
-                    resources = worker.list_resources(name if policy.enabled else None)
+                    resources = worker.list_resources(name if policy.restricts else None)
                     report.timings["list_resources_seconds"] = time.monotonic() - started
                     listing = f"ListMcpResourcesTool {len(resources)} chars in {report.timings['list_resources_seconds']:.2f}s"
                 started = time.monotonic()

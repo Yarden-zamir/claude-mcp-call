@@ -109,6 +109,11 @@ in `~/.claude-cmcp`, so your regular `claude` sessions stay clean and never load
    If `~/.claude-cmcp` uses a separate account (for example a work account at `~/.claude-work`), connectors never
    overlap.
 
+   **Or keep one login and hide every server from Claude:** start Claude Code with `--strict-mcp-config`. It then
+   loads only the servers of `--mcp-config` (none without it): no plugin servers, no `claude mcp add` servers and no
+   connectors. `cmcp` starts its own Claude Code without that flag, so the same login still reaches all of them, and
+   `~/.claude-cmcp` is not needed.
+
 5. **Reload the daemon and verify (no model call, `$0`):**
 
    ```sh
@@ -285,6 +290,15 @@ write word, so a `resolve_*` lookup tool needs a `read_only.allow` entry too. Gl
 ```json
 {"read_only": {"allow": ["resolve_library_id", "docs/render_*"], "deny": ["*_secret*"]}}
 ```
+
+To keep a server read-only on every call, also without the flag, name it in `read_only.servers` (alias, slug, name or
+glob):
+
+```json
+{"read_only": {"servers": ["mail", "calendar"], "allow": ["mail/mail_search"]}}
+```
+
+The command line, `batch`, the proxy and `--verify` all apply it. The Python `Client` applies no read-only rules.
 
 `cmcp tools <server> --read-only` lists exactly what is permitted (and names the blocked tools on stderr);
 `cmcp help <server> <tool>` gives the verdict and its reason. Blocked tools are not listed and cannot be called.

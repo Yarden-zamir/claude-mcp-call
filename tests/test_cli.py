@@ -112,7 +112,8 @@ def test_help(home: Path) -> None:
     assert run.out.startswith("echo  (echo)") and "text  string  optional" in run.out
     assert "Read-only mode: blocked" in run.out and "Example: cmcp echo echo" in run.out
     spec = cmcp("--json", "help", "echo", "whoami").json()
-    assert isinstance(spec, dict) and spec["read_only_mode"] == {"allowed": True, "reason": "allowed: read-only name 'whoami'"}
+    assert isinstance(spec, dict) and spec["read_only_mode"] == {
+        "allowed": True, "reason": "allowed: read-only name 'whoami'", "always": False}
     missing = cmcp("help", "echo", "nope")
     assert missing.code == 1 and "has no tool 'nope'" in missing.err
 
@@ -329,6 +330,22 @@ def test_read_only_rejects_unknown_actions(home: Path, tmp_path: Path, monkeypat
     assert row["ok"] is False and "blocked by --read-only" in row["error"]
     assert "mcp__echo__mark_as_read" not in executed(log)
     assert cmcp("echo", "mark_as_read").out == "marked"  # without --read-only it runs
+
+
+def test_an_always_read_only_server_needs_no_flag(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write_config(tmp_path, {"aliases": {"short": "echo"}, "read_only": {"servers": ["echo"]}})
+    log = tmp_path / "exec.log"
+    monkeypatch.setenv("FAKE_EXEC_LOG", str(log))
+    assert cmcp("echo", "whoami").out == "default"
+    for name in ("echo", "short"):
+        blocked = cmcp(name, "mark_as_read")
+        assert blocked.code == 1 and "blocked by read_only.servers in the config" in blocked.err
+        row = json.loads(cmcp("batch", stdin=json.dumps({"server": name, "tool": "mark_as_read"})).out)
+        assert row["ok"] is False and "blocked by read_only.servers" in row["error"]
+    assert "mcp__echo__mark_as_read" not in executed(log)
+    listed = cmcp("tools", "echo", tty=True)
+    assert listed.out.split()[0] == "whoami" and "blocked by read_only.servers in the config" in listed.err
+    assert "always on for this server" in cmcp("help", "echo", "whoami").out
 
 
 def test_batch_applies_the_direct_call_policy_through_aliases(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

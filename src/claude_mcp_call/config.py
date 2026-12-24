@@ -7,7 +7,7 @@ Every key is optional; a missing file means defaults. Example:
       "profiles": {"work": "~/.claude-work"},
       "aliases": {"docs": "claude.ai Example Docs"},
       "deny": ["claude.ai Chat"],
-      "read_only": {"allow": ["*_preview"], "deny": ["*_send_*"]},
+      "read_only": {"allow": ["*_preview"], "deny": ["*_send_*"], "servers": ["mail"]},
       "watches": {"radar": {"server": "chat", "tool": "read_channel", "webhook_secret": "${RADAR_SECRET}"}}
     }
 
@@ -64,6 +64,7 @@ class Config:
     deny: tuple[str, ...] = ()
     read_only_allow: tuple[str, ...] = ()
     read_only_deny: tuple[str, ...] = ()
+    read_only_servers: tuple[str, ...] = ()
     raw_watches: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
     path: Path | None = None
 
@@ -136,8 +137,8 @@ def parse_config(data: object, env: Mapping[str, str] | None = None, path: Path 
             raise ConfigError(f"profiles.{name} must be a path or {{\"path\": ...}}")
         profiles[str(name)] = Path(raw).expanduser()
     read_only = eager.get("read_only", {})
-    if not isinstance(read_only, dict) or set(read_only) - {"allow", "deny"}:
-        raise ConfigError("read_only must be an object with optional allow and deny lists")
+    if not isinstance(read_only, dict) or set(read_only) - {"allow", "deny", "servers"}:
+        raise ConfigError("read_only must be an object with optional allow, deny and servers lists")
     watches = data.get("watches", {})
     if not isinstance(watches, dict) or not all(isinstance(v, dict) for v in watches.values()):
         raise ConfigError("watches must be an object of objects")
@@ -148,6 +149,7 @@ def parse_config(data: object, env: Mapping[str, str] | None = None, path: Path 
         deny=_strings(eager.get("deny", []), "deny"),
         read_only_allow=_strings(read_only.get("allow", []), "read_only.allow"),
         read_only_deny=_strings(read_only.get("deny", []), "read_only.deny"),
+        read_only_servers=_strings(read_only.get("servers", []), "read_only.servers"),
         raw_watches={str(k): v for k, v in watches.items()},
         path=path,
     )

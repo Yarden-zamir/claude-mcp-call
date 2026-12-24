@@ -233,7 +233,7 @@ class Proxy:
     def initialize(self, params: JSON) -> JSON:
         requested = params.get("protocolVersion")
         version = requested if isinstance(requested, str) and requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
-        mode = " Read-only mode: only tools the read-only classifier permits are listed and run." if self.policy.enabled else ""
+        mode = " Read-only mode: only tools the read-only classifier permits are listed and run." if self.policy.restricts else ""
         return {
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False, "subscribe": False}},
@@ -257,13 +257,14 @@ class Proxy:
         if item is None:
             item = self.build().get(name)  # tools can appear after a login or a reconnect
         if item is None:
-            raise RpcError(INVALID_PARAMS, f"unknown tool: {name}" + (" (or blocked by --read-only)" if self.policy.enabled else ""))
+            hint = f" (or blocked by {self.policy.source})" if self.policy.restricts else ""
+            raise RpcError(INVALID_PARAMS, f"unknown tool: {name}{hint}")
         return item
 
     def _authorize(self, tool: str, key: str, server: str, what: str) -> None:
         verdict = self.policy.classify(tool, [key, server] if server else [])
         if not verdict:
-            raise RpcError(INVALID_PARAMS, f"{what} is blocked by --read-only ({verdict.reason})")
+            raise RpcError(INVALID_PARAMS, f"{what} is blocked by {self.policy.source} ({verdict.reason})")
 
     def call_tool(self, params: JSON) -> JSON:
         name = params.get("name")
@@ -289,7 +290,7 @@ class Proxy:
         owners: dict[str, tuple[str, str, str]] = {}
         for key, entry in self._entries(self.keys()):
             if not self.policy.classify("ListMcpResourcesTool", [key, entry.name]):
-                self.log(f"resources of {key!r} are not listed: ListMcpResourcesTool is blocked by --read-only")
+                self.log(f"resources of {key!r} are not listed: ListMcpResourcesTool is blocked by {self.policy.source}")
                 continue
             try:
                 answer = call_retrying(self.backend, "", "ListMcpResourcesTool", {"server": entry.name}, str(entry.profile.path))

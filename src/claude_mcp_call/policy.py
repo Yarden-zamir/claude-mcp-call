@@ -1,4 +1,5 @@
-"""The fail-closed `--read-only` classifier.
+"""The fail-closed read-only classifier: for every server with `--read-only`, and always for the servers in the
+config's `read_only.servers`.
 
 Claude Code strips MCP `annotations` (`readOnlyHint`) from the tools it offers, so read-only mode decides by name,
 before anything runs:
@@ -25,6 +26,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from .config import Config
+from .registry import derive_slug
 
 __all__ = ["READ_NAMES", "READ_PREFIXES", "WRITE_WORDS", "ReadOnlyPolicy", "Verdict", "server_prefixes", "words"]
 
@@ -103,6 +105,21 @@ def _read_match(stems: Sequence[tuple[str, ...]]) -> str | None:
     return None
 
 
+# What the registry appends to a slug on a clash (`chat-claudeai`, `chat-2`).
+_CLASH_SUFFIX = re.compile(r"-(?:(?:plugin|user|project|local|dynamic|claudeai|server)(?:-\d+)?|\d+)$")
+
+
+def _server_patterns(config: Config) -> tuple[str, ...]:
+    """The configured `read_only.servers` in every form a call can name them. A clash slug (`chat-claudeai`) also
+    covers its bare slug: the full name alone cannot tell the two apart, so the rule covers too much, never too little."""
+    out: dict[str, None] = {}
+    for entry in config.read_only_servers:
+        for name in (entry, config.aliases.get(entry, entry)):
+            slug = derive_slug(name) if not set(name) & set("*?[") else name
+            out |= dict.fromkeys((name, slug, _CLASH_SUFFIX.sub("", slug)))
+    return tuple(out)
+
+
 @dataclass(frozen=True, slots=True)
 class Verdict:
     allowed: bool
@@ -114,24 +131,43 @@ class Verdict:
 
 @dataclass(frozen=True, slots=True)
 class ReadOnlyPolicy:
-    """`allow` and `deny` are the config's `read_only` globs. `enabled=False` permits every tool."""
+    """`allow` and `deny` are the config's `read_only` globs. `enabled=False` permits every tool, except on `servers`,
+    which are always read-only."""
 
     enabled: bool = True
     allow: tuple[str, ...] = ()
     deny: tuple[str, ...] = ()
+    servers: tuple[str, ...] = ()
 
     @classmethod
     def from_config(cls, config: Config | None, *, enabled: bool = True) -> ReadOnlyPolicy:
         if config is None:
             return cls(enabled)
-        return cls(enabled, tuple(config.read_only_allow), tuple(config.read_only_deny))
+        return cls(enabled, tuple(config.read_only_allow), tuple(config.read_only_deny), _server_patterns(config))
+
+    @property
+    def restricts(self) -> bool:
+        """Whether read-only mode covers every server or at least one."""
+        return self.enabled or bool(self.servers)
+
+    @property
+    def source(self) -> str:
+        """What turned read-only mode on, for messages."""
+        return "--read-only" if self.enabled else "read_only.servers in the config"
+
+    def covers(self, servers: Iterable[str]) -> bool:
+        """Whether read-only mode holds for a server that goes by these names."""
+        if self.enabled:
+            return True
+        names = {n for s in servers if s for n in (s, derive_slug(s))}
+        return any(fnmatch.fnmatchcase(n, pattern) for pattern in self.servers for n in names)
 
     def classify(self, tool: str, servers: Iterable[str] = ()) -> Verdict:
         """Whether `tool` may run in read-only mode, and why. `servers` are names the tool's server goes by (the key
         used and the full name), for `<server>/<tool>` globs."""
-        if not self.enabled:
-            return Verdict(True, "read-only mode is off")
         servers = [s for s in servers if s]
+        if not self.covers(servers):
+            return Verdict(True, "read-only mode is off")
         subjects = [tool, *(f"{s}/{tool}" for s in servers)]
         for pattern in self.deny:
             if any(fnmatch.fnmatchcase(s, pattern) for s in subjects):

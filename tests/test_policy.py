@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from claude_mcp_call import ReadOnlyPolicy, load_config
+from claude_mcp_call.config import parse_config
 from claude_mcp_call.policy import server_prefixes, words
 
 POLICY = ReadOnlyPolicy()
@@ -119,3 +120,21 @@ def test_policy_from_config_file(tmp_path: Path) -> None:
     assert policy.classify("hi") and not policy.classify("get_me") and not policy.classify("send")
     assert ReadOnlyPolicy.from_config(None).classify("get_me")
     assert ReadOnlyPolicy.from_config(load_config(path), enabled=False).classify("send")
+
+
+@pytest.mark.parametrize("entry", ["office", "claude.ai Office", "mail", "off*"])
+@pytest.mark.parametrize("names", [["office", "claude.ai Office"], ["mail", "claude.ai Office"], ["claude.ai Office"]])
+def test_an_always_read_only_server_is_covered_under_every_name(entry: str, names: list[str]) -> None:
+    config = parse_config({"aliases": {"mail": "claude.ai Office"}, "read_only": {"servers": [entry], "allow": ["hi"]}})
+    policy = ReadOnlyPolicy.from_config(config, enabled=False)
+    assert policy.restricts and policy.source == "read_only.servers in the config"
+    assert not policy.classify("send_mail", names) and not policy.classify("mark_as_read", names)
+    assert policy.classify("get_me", names) and policy.classify("hi", names)
+    assert policy.classify("send_message", ["chat", "plugin:chat:chat"])  # another server keeps its writes
+    assert policy.classify("WebFetch")  # so do built-ins
+
+
+def test_a_clash_slug_covers_the_bare_slug_too() -> None:
+    policy = ReadOnlyPolicy.from_config(parse_config({"read_only": {"servers": ["chat-claudeai"]}}), enabled=False)
+    assert not policy.classify("send_message", ["chat-claudeai", "claude.ai Chat"])
+    assert not policy.classify("send_message", ["claude.ai Chat"])  # the full name does not tell which slug it has
