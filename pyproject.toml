@@ -1,6 +1,6 @@
 [project]
 name = "claude-mcp-call"
-version = "1.0.3"
+version = "1.1.0"
 description = "Call MCP tools, resources and claude.ai connectors through Claude Code, with no model call"
 readme = "README.md"
 license = "MIT"
