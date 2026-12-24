@@ -332,6 +332,18 @@ def test_read_only_rejects_unknown_actions(home: Path, tmp_path: Path, monkeypat
     assert cmcp("echo", "mark_as_read").out == "marked"  # without --read-only it runs
 
 
+def test_a_server_outside_the_list_is_neither_listed_nor_callable(home: Path, tmp_path: Path,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    write_config(tmp_path, {"servers": ["locked"]})
+    log = tmp_path / "exec.log"
+    monkeypatch.setenv("FAKE_EXEC_LOG", str(log))
+    assert [line.split("\t")[0] for line in cmcp("ls").out.splitlines()] == ["locked"]
+    refused = cmcp("echo", "whoami")
+    assert refused.code == 1 and "unknown server 'echo'" in refused.err
+    row = json.loads(cmcp("batch", stdin=json.dumps({"server": "echo", "tool": "whoami"})).out)
+    assert row["ok"] is False and not any(name.startswith("mcp__") for name in executed(log))
+
+
 def test_an_always_read_only_server_needs_no_flag(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     write_config(tmp_path, {"aliases": {"short": "echo"}, "read_only": {"servers": ["echo"]}})
     log = tmp_path / "exec.log"

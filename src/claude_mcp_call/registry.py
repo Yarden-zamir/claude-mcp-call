@@ -1,6 +1,7 @@
 """One server table across Claude Code profiles: short slugs, plugin-over-connector precedence, routing,
 actionable diagnostics and schema lookup. Nothing here names a vendor: slugs derive from server names."""
 
+import fnmatch
 import json
 import re
 from collections.abc import Iterable, Mapping
@@ -46,6 +47,15 @@ def derive_slug(name: str) -> str:
     if name.startswith("claude-in-"):
         return slugify(name.removeprefix("claude-in-"))
     return slugify(name) or name
+
+
+def offers(config: Config, name: str) -> bool:
+    """Whether the config's `servers` list, when it has one, names this server: by exact name, slug, alias or glob."""
+    if config.servers is None:
+        return True
+    names = (name, derive_slug(name))
+    wanted = {e for entry in config.servers for e in (entry, config.aliases.get(entry, entry))}
+    return any(fnmatch.fnmatchcase(n, pattern) for pattern in wanted for n in names)
 
 
 def is_connector(info: ServerInfo) -> bool:
@@ -132,9 +142,14 @@ class Registry:
         self._servers: dict[tuple[str, str], tuple[Profile, ServerInfo]] = {}
         self._tools: dict[tuple[str, str], list[ToolSpec]] = {}
         self._profiles: dict[str, Profile] = {}
+        self._unoffered: dict[str, set[str]] = {}
 
     def add(self, profile: Profile, servers: Iterable[ServerInfo], specs: Iterable[ToolSpec] = ()) -> None:
-        """Replace what this registry knows about one profile."""
+        """Replace what this registry knows about one profile. A server outside the config's `servers` does not exist
+        here, so no listing shows it and no key or name reaches it."""
+        servers = list(servers)
+        self._unoffered[profile.name] = {i.name for i in servers if not offers(self.config, i.name)}
+        servers = [i for i in servers if i.name not in self._unoffered[profile.name]]
         self._profiles[profile.name] = profile
         for key in [k for k in self._servers if k[0] == profile.name]:
             del self._servers[key]
@@ -231,9 +246,11 @@ class Registry:
         raise RegistryError(f"server {entry.name!r} has no tool {tool!r} (tools: {names})")
 
     def denies(self, profile: Profile) -> list[str]:
-        """deniedMcpServers for a worker of this profile: config `deny` plus connectors that duplicate a plugin."""
+        """deniedMcpServers for a worker of this profile: config `deny`, servers outside the config's
+        `servers`, and connectors that duplicate a plugin."""
         infos = [i for p, i in self._servers.values() if p.name == profile.name]
-        return sorted(set(self.config.deny) | set(precedence_denies(infos, enabled_plugins(profile.path))))
+        return sorted(set(self.config.deny) | self._unoffered.get(profile.name, set())
+                      | set(precedence_denies(infos, enabled_plugins(profile.path))))
 
     def diagnostics(self) -> list[str]:
         return [d for e in self.entries() if (d := e.diagnostic)]

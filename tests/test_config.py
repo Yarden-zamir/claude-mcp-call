@@ -58,6 +58,7 @@ def test_full_config_with_interpolation(tmp_path: Path) -> None:
     ({"profiles": {"w": 3}}, r"profiles\.w"),
     ({"read_only": {"maybe": []}}, "read_only"),
     ({"show_hidden": "yes"}, "show_hidden"),
+    ({"servers": "docs"}, "servers"),
     ({"watches": {"w": 1}}, "watches"),
     ({"deny": ["${NOPE}"]}, r"deny\[0\]: environment variable NOPE"),
 ])

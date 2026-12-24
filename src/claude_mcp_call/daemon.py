@@ -1054,12 +1054,13 @@ class Hub:
                 pool.release(slot)
                 raise
             # Claude Code hides a plugin when a claude.ai connector duplicates it: deny that connector once and
-            # restart, so the pool offers the plugin.
+            # restart, so the pool offers the plugin. Servers outside the config's `servers` go the same way, so
+            # later workers do not start them.
             duplicates = set(self._view(pool.mode, [pool.profile]).denies(pool.profile)) - set(pool.base_deny)
             if duplicates and not pool.precedence_checked:
                 pool.precedence_checked = True
                 pool.base_deny = tuple(sorted(set(pool.base_deny) | duplicates))
-                self._log(f"profile {pool.profile.name!r}: denying duplicate connectors {sorted(duplicates)} and restarting")
+                self._log(f"profile {pool.profile.name!r}: denying {sorted(duplicates)} (duplicates, or outside `servers`) and restarting")
                 pool.release(slot, retire=True)
                 continue
             pool.precedence_checked = True

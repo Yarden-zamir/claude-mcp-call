@@ -118,11 +118,13 @@ in `~/.claude-cmcp`, so your regular `claude` sessions stay clean and never load
    and let `cmcp` load them anyway, in `~/.config/claude-mcp-call/config.json`:
 
    ```json
-   {"show_hidden": true}
+   {"show_hidden": true, "servers": ["docs", "mail", "chat"]}
    ```
 
-   `~/.claude-cmcp` is not needed then, and one sign-in serves both. What `cmcp` itself leaves out goes in its own
-   `deny`. For a single session, `claude --strict-mcp-config` also hides every server and does not affect `cmcp`.
+   `servers` is the full list of what `cmcp` offers (aliases, slugs, names or globs). Any other server of the profile,
+   also one that is added later, is neither listed nor callable. Leave the key out to offer every server.
+
+   `~/.claude-cmcp` is not needed then, and one sign-in serves both. For a single session, `claude --strict-mcp-config` also hides every server and does not affect `cmcp`.
 
 5. **Reload the daemon and verify (no model call, `$0`):**
 

@@ -33,7 +33,7 @@ __all__ = [
     "resolve_profile",
 ]
 
-TOP_LEVEL_KEYS = frozenset({"$schema", "default_profile", "profiles", "aliases", "deny", "read_only", "show_hidden", "watches"})
+TOP_LEVEL_KEYS = frozenset({"$schema", "default_profile", "profiles", "aliases", "deny", "read_only", "servers", "show_hidden", "watches"})
 _VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 DEFAULT_PROFILE = "default"
 
@@ -66,6 +66,7 @@ class Config:
     read_only_deny: tuple[str, ...] = ()
     read_only_servers: tuple[str, ...] = ()
     show_hidden: bool = False
+    servers: tuple[str, ...] | None = None  # the only servers offered; None offers every server
     raw_watches: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
     path: Path | None = None
 
@@ -155,6 +156,7 @@ def parse_config(data: object, env: Mapping[str, str] | None = None, path: Path 
         read_only_deny=_strings(read_only.get("deny", []), "read_only.deny"),
         read_only_servers=_strings(read_only.get("servers", []), "read_only.servers"),
         show_hidden=show_hidden,
+        servers=_strings(eager["servers"], "servers") if "servers" in eager else None,
         raw_watches={str(k): v for k, v in watches.items()},
         path=path,
     )

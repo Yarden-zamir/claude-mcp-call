@@ -71,6 +71,13 @@
         }
       }
     },
+    "servers": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "the only servers that cmcp offers: aliases, slugs, names or globs; leave it out to offer every server"
+    },
     "show_hidden": {
       "type": "boolean",
       "description": "also load the servers that a profile's settings hide from Claude Code (disableClaudeAiConnectors, deniedMcpServers); leave some out with deny"

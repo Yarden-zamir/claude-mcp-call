@@ -11,6 +11,7 @@ from claude_mcp_call.registry import (
     derive_slug,
     diagnose,
     enabled_plugins,
+    offers,
     precedence_denies,
 )
 
@@ -94,6 +95,23 @@ def test_denies_merge_config_and_precedence(tmp_path: Path) -> None:
     reg = Registry(Config(deny=("claude.ai Dead",)))
     reg.add(profile, [ServerInfo("claude.ai Slack", "connected", "claudeai")])
     assert reg.denies(profile) == ["claude.ai Dead", "claude.ai Slack"]
+
+
+@pytest.mark.parametrize("entry", ["chat", "plugin:chat:chat", "talk", "ch*"])
+def test_only_offered_servers_exist(entry: str, tmp_path: Path) -> None:
+    config = Config(servers=(entry,), aliases={"talk": "plugin:chat:chat"} if entry == "talk" else {})
+    registry, profile = Registry(config), Profile("default", tmp_path, "test")
+    registry.add(profile, [ServerInfo("plugin:chat:chat", "connected"), ServerInfo("claude.ai Colleague", "connected")],
+                 [ToolSpec("claude.ai Colleague", "read", "mcp__claude_ai_Colleague__read", "", {})])
+    assert [e.name for e in registry.entries()] == ["plugin:chat:chat"]
+    for key in ("colleague", "claude.ai Colleague"):
+        with pytest.raises(RegistryError, match="unknown server"):
+            registry.resolve(key, exact=key.startswith("claude"))
+    assert registry.denies(profile) == ["claude.ai Colleague"]  # so later workers do not start it
+
+
+def test_an_empty_list_offers_nothing_and_no_list_offers_all() -> None:
+    assert not offers(Config(servers=()), "docs") and offers(Config(), "docs")
 
 
 def test_add_replaces_a_profile() -> None:
