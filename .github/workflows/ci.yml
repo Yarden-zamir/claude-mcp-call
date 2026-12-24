@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# One run at a time per branch, in push order, so two pushes never release at once. Never cancel a running release.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -19,3 +24,47 @@ jobs:
       - run: uv run pytest
       - run: uvx ruff check src tests
       - run: uvx ty check
+
+  # The version commit and the release use the default token, which starts no other workflow. So there is no release
+  # loop, and the formula sync runs here instead of on `release: published`.
+  release:
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+      - id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/release.sh
+      # TOKEN can push branches and open pull requests in Yarden-zamir/homebrew-tap.
+      - name: Check the token of the Homebrew tap
+        if: steps.release.outputs.tag
+        env:
+          TOKEN: ${{ secrets.TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::The release is out, but the formula is not updated: the repository secret TOKEN is missing. Add it, then rerun the failed jobs."
+            exit 1
+          fi
+
+  homebrew:
+    needs: release
+    if: needs.release.outputs.tag
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: Yarden-zamir/homebrew-tap/.github/workflows/sync-formula.yml@main
+    with:
+      formula: claude-mcp-call
+      tag: ${{ needs.release.outputs.tag }}
+      repository: Yarden-zamir/claude-mcp-call
+    secrets:
+      token: ${{ secrets.TOKEN }}

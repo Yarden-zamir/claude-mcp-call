@@ -652,3 +652,10 @@ HTTP request except the `cmcp watch --webhook` POSTs to the URL you give.
 - Managed (enterprise) settings can override `ANTHROPIC_BASE_URL`. `--verify` detects this.
 - When a plugin and a claude.ai connector point at the same server, Claude Code suppresses the plugin. Turn off
   the connector with `deny=[...]`; `Registry.denies()` computes it from enabled plugins.
+
+## Releases
+
+A push to `main` that changes a shipped file (`src`, `examples`, `config.schema.json`, `.homebrew`, `pyproject.toml`)
+is released when the tests pass: version commit, tag, GitHub release and Homebrew formula. The commit types since the
+last tag set the version: `!` or `BREAKING CHANGE:` gives a major, `feat` a minor, all else a patch. To choose the
+version yourself, set it with `uv version X.Y.Z` in the push. If a release stops half way, rerun the failed jobs.
