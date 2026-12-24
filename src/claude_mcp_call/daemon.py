@@ -1585,6 +1585,17 @@ class _NotSent(DaemonError):
 LOST = "lost the connection to the daemon (it exited or crashed) before an answer arrived; the request may or may not have run"
 
 
+def is_older(version: object, than: str) -> bool:
+    """Whether a release version such as 1.2.0 is older. Unknown versions never are, so two installs of which one has
+    no version do not replace each other's daemon in turn."""
+    def parts(text: object) -> tuple[int, ...] | None:
+        numbers = str(text).split(".")
+        return tuple(map(int, numbers)) if len(numbers) > 1 and all(n.isdecimal() for n in numbers) else None
+
+    old, new = parts(version), parts(than)
+    return old is not None and new is not None and old < new
+
+
 class DaemonConnection:
     """One client connection: thread-safe, pipelined requests matched by id. It starts the daemon when no daemon
     answers, and reconnects (restarting it) after a crash. A request whose connection broke before its answer
@@ -1630,7 +1641,8 @@ class DaemonConnection:
                     self._close_sock(sock)
                     continue
                 info = hello if isinstance(hello, dict) else {}
-                if info.get("protocol") != PROTOCOL:
+                # A daemon that an upgrade left behind reads neither new config keys nor new code.
+                if info.get("protocol") != PROTOCOL or is_older(info.get("version"), VERSION):
                     with contextlib.suppress(DaemonError):
                         self._roundtrip(sock, "shutdown", {}, 10.0)
                     self._close_sock(sock)

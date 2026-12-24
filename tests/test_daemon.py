@@ -30,6 +30,7 @@ from claude_mcp_call import (
 )
 from claude_mcp_call.config import Profile
 from claude_mcp_call.daemon import (
+    PROTOCOL,
     Coalescer,
     Hub,
     Mode,
@@ -40,6 +41,7 @@ from claude_mcp_call.daemon import (
     _locked,
     _pid_alive,
     daemon_env,
+    is_older,
     socket_dir,
 )
 from claude_mcp_call.engine import ServerInfo
@@ -888,6 +890,44 @@ def test_concurrent_cold_starts_leave_one_daemon_and_stop_confirms(fake_claude: 
     time.sleep(2.0)  # a late contender would have bound by now
     assert not sock.exists() and not _locked(sock.with_suffix(".pid"))
     assert stop_daemon(sock) is False
+
+
+@pytest.mark.parametrize(("version", "than", "older"), [
+    ("1.1.0", "1.2.0", True), ("1.9.0", "1.10.0", True), ("1.2.0", "1.2.0", False), ("1.3.0", "1.2.0", False),
+    ("0", "1.2.0", False), ("1.1.0", "0", False), (None, "1.2.0", False),
+])
+def test_is_older(version: object, than: str, older: bool) -> None:
+    assert is_older(version, than) is older
+
+
+def test_a_newer_client_replaces_the_daemon_that_an_upgrade_left_behind(
+        fake_claude: tuple[str, ...], sock: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("claude_mcp_call.daemon.VERSION", "1.2.0")
+    sock.parent.mkdir(parents=True, mode=0o700)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(sock))
+    listener.listen(8)
+    asked: list[str] = []
+
+    def old_daemon() -> None:
+        conn, _ = listener.accept()
+        with conn, conn.makefile("rb") as lines:
+            for line in lines:
+                request = json.loads(line)
+                asked.append(request["method"])
+                result = {"protocol": PROTOCOL, "version": "1.1.0", "pid": 1}
+                conn.sendall(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode() + b"\n")
+                if request["method"] == "shutdown":
+                    listener.close()
+                    sock.unlink()
+                    return
+
+    thread = threading.Thread(target=old_daemon)
+    thread.start()
+    with client(fake_claude) as c:
+        assert c.status()["pid"] != 1
+    thread.join(timeout=10)
+    assert asked == ["hello", "shutdown"]
 
 
 def test_stop_daemon_reports_an_unconfirmed_shutdown(sock: Path) -> None:
