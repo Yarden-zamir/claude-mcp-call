@@ -510,8 +510,10 @@ class Pool:
     `acquire` raises it, no worker is started again and idle workers close, until a refresh replaces the pool."""
 
     def __init__(self, profile: Profile, mode: Mode, options: Options, *, settings: PoolSettings,
-                 base_deny: Iterable[str], negative: NegativeCache, generation: int, log: Callable[[str], None]):
+                 base_deny: Iterable[str], negative: NegativeCache, generation: int, log: Callable[[str], None],
+                 show_hidden: bool = False):
         self.profile = profile
+        self.show_hidden = show_hidden
         self.mode = mode
         self.key: PoolKey = (str(profile.path), mode)
         self.generation = generation
@@ -628,7 +630,8 @@ class Pool:
                     return
             worker = Worker(config_dir=self.profile.config_dir, cwd=mode.cwd, chrome=mode.chrome,
                             builtin_tools=mode.builtin_tools, deny=slot.deny, mcp_config=mode.mcp_config,
-                            timeout=self.timeout, connect_timeout=self.connect_timeout, claude=mode.claude)
+                            timeout=self.timeout, connect_timeout=self.connect_timeout, claude=mode.claude,
+                            show_hidden=self.show_hidden)
             with self._cv:
                 cancelled = self._cancelled(slot)
             if cancelled:
@@ -906,7 +909,7 @@ class Hub:
             if pool is None:
                 pool = Pool(profile, options.mode, options, settings=self.settings,
                             base_deny={*options.mode.deny, *self.config().deny}, negative=self.negative,
-                            generation=self._generation, log=self._log)
+                            generation=self._generation, log=self._log, show_hidden=self.config().show_hidden)
                 self._pools[key] = pool
             return pool
 

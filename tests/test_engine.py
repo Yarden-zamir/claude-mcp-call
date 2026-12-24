@@ -32,6 +32,7 @@ from claude_mcp_call.engine import (
     text_sse,
     tool_use_sse,
     unavailable_reason,
+    unhidden_profile,
     unwrap_persisted,
     webfetch_markdown,
 )
@@ -80,6 +81,23 @@ def test_build_command_launch_contract() -> None:
     assert cmd[cmd.index("--tools") + 1] == "ListMcpResourcesTool,ReadMcpResourceTool,WebFetch"
     assert cmd[cmd.index("--setting-sources") + 1] == "user,project,local"
     assert cmd[-2:] == ["--mcp-config", "a.json"]
+
+
+def test_a_worker_can_load_what_the_profile_hides(tmp_path: Path) -> None:
+    (tmp_path / "settings.json").write_text(json.dumps({
+        "disableClaudeAiConnectors": True, "deniedMcpServers": [{"serverName": "docs"}], "enabledPlugins": {"chat@x": True},
+        "env": {"CORP": "1", "ANTHROPIC_BASE_URL": "https://elsewhere"}}))
+    (tmp_path / ".claude.json").write_text(json.dumps({"mcpServers": {"docs": {"command": "docs"}}}))
+    profile, servers = unhidden_profile(tmp_path)
+    assert servers == {"docs": {"command": "docs"}} and profile["enabledPlugins"] == {"chat@x": True}
+    settings = build_settings("http://127.0.0.1:1", ["noise"], profile=profile)
+    assert "disableClaudeAiConnectors" not in settings and settings["deniedMcpServers"] == [{"serverName": "noise"}]
+    env = settings["env"]
+    assert isinstance(env, dict) and env["CORP"] == "1" and env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:1"
+    for project, sources in ((False, "project"), (True, "project,local")):  # never `user`, whose settings hide servers
+        command = build_command("/s", project=project, user_settings=False)
+        assert command[command.index("--setting-sources") + 1] == sources
+    assert unhidden_profile(tmp_path / "missing") == ({}, {})
 
 
 def test_build_settings_uses_denied_never_allowed() -> None:

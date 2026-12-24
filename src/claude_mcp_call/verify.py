@@ -166,7 +166,8 @@ def verify(probe: Call | None = None, *, config_dir: str | os.PathLike[str] | No
             "CLAUDE_CODE_SSE_PORT": "1", "CLAUDE_CONFIG_DIR": str(Path.home() / ".claude-does-not-exist"),
         }
         started = time.monotonic()
-        with Worker(config_dir=profile, deny=deny, connect_timeout=connect_timeout, claude=claude, env=base) as worker:
+        with Worker(config_dir=profile, deny=deny, connect_timeout=connect_timeout, claude=claude, env=base,
+                    show_hidden=config is not None and config.show_hidden) as worker:
             report.timings["boot_seconds"] = time.monotonic() - started
             stats = worker.stats()
             _require_zero(worker, trap)

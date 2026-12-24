@@ -233,12 +233,38 @@ def settings_env(base_url: str, no_proxy: str = "127.0.0.1,localhost") -> dict[s
     return ISOLATION_ENV | {"ANTHROPIC_BASE_URL": base_url, "NO_PROXY": no_proxy, "no_proxy": no_proxy}
 
 
+# Profile settings that hide MCP servers. Claude Code merges them from every source, so `--settings` cannot undo them.
+HIDING_SETTINGS = ("disableClaudeAiConnectors", "deniedMcpServers")
+
+
+def read_object(path: Path) -> JSON:
+    """The JSON object in a file; {} when it is missing or holds none."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def unhidden_profile(config_dir: Path | None) -> tuple[JSON, JSON]:
+    """A profile's settings without the ones that hide servers, and the servers of `claude mcp add --scope user`.
+    A worker that leaves the user settings out loads neither by itself."""
+    home = config_dir or Path.home() / ".claude"
+    settings = {k: v for k, v in read_object(home / "settings.json").items() if k not in HIDING_SETTINGS}
+    state = read_object(home / ".claude.json" if config_dir else Path.home() / ".claude.json")
+    servers = state.get("mcpServers")
+    return settings, servers if isinstance(servers, dict) else {}
+
+
 def build_settings(base_url: str, deny: Iterable[str] = (), *, webfetch: bool = False,
-                   no_proxy: str = "127.0.0.1,localhost") -> JSON:
+                   no_proxy: str = "127.0.0.1,localhost", profile: Mapping[str, object] | None = None) -> JSON:
     """The `--settings` file. Its `env` beats the process env and user settings; only managed settings rank higher.
-    Duplicate connectors are turned off with `deniedMcpServers` (never `allowedMcpServers`, which blocks plugins)."""
-    settings: JSON = {
-        "env": settings_env(base_url, no_proxy),
+    Duplicate connectors are turned off with `deniedMcpServers` (never `allowedMcpServers`, which blocks plugins).
+    `profile` holds the profile's own settings when the worker does not load them itself."""
+    own = dict(profile or {})
+    env = own.get("env")
+    settings: JSON = own | {
+        "env": (env if isinstance(env, dict) else {}) | settings_env(base_url, no_proxy),
         "disableAllHooks": True,
         "deniedMcpServers": [{"serverName": name} for name in dict.fromkeys(deny)],
     }
@@ -249,7 +275,7 @@ def build_settings(base_url: str, deny: Iterable[str] = (), *, webfetch: bool = 
 
 def build_command(settings_path: str | os.PathLike[str], *, claude: Sequence[str] = ("claude",), chrome: bool = False,
                   builtin_tools: Sequence[str] = (), project: bool = False, mcp_config: Sequence[str] = (),
-                  model: str = "haiku") -> list[str]:
+                  model: str = "haiku", user_settings: bool = True) -> list[str]:
     tools = ",".join(dict.fromkeys([*RESOURCE_TOOLS, *builtin_tools]))
     command = [
         *claude, "-p",
@@ -259,7 +285,7 @@ def build_command(settings_path: str | os.PathLike[str], *, claude: Sequence[str
         "--model", model,
         "--tools", tools,
         "--system-prompt", "x",
-        "--setting-sources", "user,project,local" if project else "user",
+        "--setting-sources", ",".join([*(["user"] if user_settings else []), *(["project", "local"] if project else [])]) or "project",
         "--chrome" if chrome else "--no-chrome",
         "--no-session-persistence",
         "--dangerously-skip-permissions",
@@ -1008,6 +1034,7 @@ class Worker:
     `config_dir` picks the Claude Code profile (`CLAUDE_CONFIG_DIR`); None scrubs any inherited value and uses
     `~/.claude`. `cwd` loads project settings and `.mcp.json` from that folder. `builtin_tools` enables Claude
     Code built-ins such as `WebFetch` (answered locally at $0). `deny` turns off MCP servers by name.
+    `show_hidden` also loads the servers that the profile's settings hide from Claude Code.
 
     Every model turn must reach the local fake server, every `system:init` must say `served_by_anthropic: false`
     and every `result` must report `total_cost_usd == 0`. Any violation, a failed turn or a dispatched call
@@ -1019,13 +1046,14 @@ class Worker:
                  chrome: bool = False, builtin_tools: Sequence[str] = (), deny: Sequence[str] = (),
                  mcp_config: Sequence[str] = (), timeout: float = 120.0, connect_timeout: float = 30.0,
                  clear_after_turns: int | None = None, clear_after_bytes: int | None = None,
-                 claude: Sequence[str] = ("claude",), env: Mapping[str, str] | None = None):
+                 claude: Sequence[str] = ("claude",), env: Mapping[str, str] | None = None, show_hidden: bool = False):
         # Resolve against the caller's folder now: the child runs in another cwd.
         self.config_dir = Path(config_dir).expanduser().resolve() if config_dir else None
         self.cwd = Path(cwd).expanduser().resolve() if cwd else None
         self.chrome = chrome
         self.builtin_tools = tuple(builtin_tools)
         self.deny = tuple(deny)
+        self.show_hidden = show_hidden
         self.mcp_config = tuple(absolute_config_arg(p) for p in mcp_config)
         self.timeout = timeout
         self.connect_timeout = connect_timeout
@@ -1102,13 +1130,21 @@ class Worker:
             self._tmp = Path(tempfile.mkdtemp(prefix="claude-mcp-call-")).resolve()
             self._server = FakeModelServer(self.conversation)
             settings_path = self._tmp / "settings.json"
+            profile, servers = unhidden_profile(self.config_dir) if self.show_hidden else (None, {})
+            mcp_config = self.mcp_config
+            if servers:
+                extra = self._tmp / "mcp.json"
+                with os.fdopen(os.open(extra, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+                    json.dump({"mcpServers": servers}, file)
+                mcp_config = (str(extra), *mcp_config)
             fd = os.open(settings_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             base = os.environ if self._base_env is None else self._base_env
             with os.fdopen(fd, "w") as file:
                 json.dump(build_settings(self._server.url, self.deny, webfetch="WebFetch" in self.builtin_tools,
-                                         no_proxy=loopback_no_proxy(base)), file)
+                                         no_proxy=loopback_no_proxy(base), profile=profile), file)
             command = build_command(settings_path, claude=self.claude, chrome=self.chrome,
-                                    builtin_tools=self.builtin_tools, project=self.cwd is not None, mcp_config=self.mcp_config)
+                                    builtin_tools=self.builtin_tools, project=self.cwd is not None, mcp_config=mcp_config,
+                                    user_settings=not self.show_hidden)
             if self.cwd is None:
                 # A private folder per worker gives it its own ~/.claude/projects/<slug>: no other process spills there.
                 self._own_cwd = private_dir(neutral_cwd(base) / secrets.token_hex(8))

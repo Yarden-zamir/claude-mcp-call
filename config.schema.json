@@ -71,6 +71,10 @@
         }
       }
     },
+    "show_hidden": {
+      "type": "boolean",
+      "description": "also load the servers that a profile's settings hide from Claude Code (disableClaudeAiConnectors, deniedMcpServers); leave some out with deny"
+    },
     "watches": {
       "type": "object",
       "description": "named watches: cmcp watch NAME",

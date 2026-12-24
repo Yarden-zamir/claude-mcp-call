@@ -109,10 +109,20 @@ in `~/.claude-cmcp`, so your regular `claude` sessions stay clean and never load
    If `~/.claude-cmcp` uses a separate account (for example a work account at `~/.claude-work`), connectors never
    overlap.
 
-   **Or keep one login and hide every server from Claude:** start Claude Code with `--strict-mcp-config`. It then
-   loads only the servers of `--mcp-config` (none without it): no plugin servers, no `claude mcp add` servers and no
-   connectors. `cmcp` starts its own Claude Code without that flag, so the same login still reaches all of them, and
-   `~/.claude-cmcp` is not needed.
+   **Or keep one login and hide every server from Claude Code only.** Turn them off in `~/.claude/settings.json`:
+
+   ```json
+   {"disableClaudeAiConnectors": true, "deniedMcpServers": [{"serverName": "docs"}]}
+   ```
+
+   and let `cmcp` load them anyway, in `~/.config/claude-mcp-call/config.json`:
+
+   ```json
+   {"show_hidden": true}
+   ```
+
+   `~/.claude-cmcp` is not needed then, and one sign-in serves both. What `cmcp` itself leaves out goes in its own
+   `deny`. For a single session, `claude --strict-mcp-config` also hides every server and does not affect `cmcp`.
 
 5. **Reload the daemon and verify (no model call, `$0`):**
 

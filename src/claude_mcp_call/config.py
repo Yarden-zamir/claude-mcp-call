@@ -33,7 +33,7 @@ __all__ = [
     "resolve_profile",
 ]
 
-TOP_LEVEL_KEYS = frozenset({"$schema", "default_profile", "profiles", "aliases", "deny", "read_only", "watches"})
+TOP_LEVEL_KEYS = frozenset({"$schema", "default_profile", "profiles", "aliases", "deny", "read_only", "show_hidden", "watches"})
 _VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 DEFAULT_PROFILE = "default"
 
@@ -65,6 +65,7 @@ class Config:
     read_only_allow: tuple[str, ...] = ()
     read_only_deny: tuple[str, ...] = ()
     read_only_servers: tuple[str, ...] = ()
+    show_hidden: bool = False
     raw_watches: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
     path: Path | None = None
 
@@ -139,6 +140,9 @@ def parse_config(data: object, env: Mapping[str, str] | None = None, path: Path 
     read_only = eager.get("read_only", {})
     if not isinstance(read_only, dict) or set(read_only) - {"allow", "deny", "servers"}:
         raise ConfigError("read_only must be an object with optional allow, deny and servers lists")
+    show_hidden = eager.get("show_hidden", False)
+    if not isinstance(show_hidden, bool):
+        raise ConfigError("show_hidden must be true or false")
     watches = data.get("watches", {})
     if not isinstance(watches, dict) or not all(isinstance(v, dict) for v in watches.values()):
         raise ConfigError("watches must be an object of objects")
@@ -150,6 +154,7 @@ def parse_config(data: object, env: Mapping[str, str] | None = None, path: Path 
         read_only_allow=_strings(read_only.get("allow", []), "read_only.allow"),
         read_only_deny=_strings(read_only.get("deny", []), "read_only.deny"),
         read_only_servers=_strings(read_only.get("servers", []), "read_only.servers"),
+        show_hidden=show_hidden,
         raw_watches={str(k): v for k, v in watches.items()},
         path=path,
     )
