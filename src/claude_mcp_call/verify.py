@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import system
 from .config import Config, Profile
 from .engine import (
     MODEL_PATH,
@@ -86,10 +87,10 @@ def _check_trap(trap: _Trap, config_dir: Path | None, claude: Sequence[str], say
                            "deniedMcpServers": [{"serverName": name} for name in dict.fromkeys(deny)]})
     started = time.monotonic()
     # Its own session, so everything it starts (MCP servers, helpers) is one group that ends with it.
-    prompt = subprocess.Popen([*claude, "-p", "say hi", "--model", "haiku", "--tools", "", "--no-session-persistence",
+    prompt = system.popen_group([*claude, "-p", "say hi", "--model", "haiku", "--tools", "", "--no-session-persistence",
                                "--setting-sources", "user", "--settings", settings],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              env=child_env(trap.url, config_dir), start_new_session=True)
+                              env=child_env(trap.url, config_dir))
     try:
         deadline = time.monotonic() + 60
         while not trap.model_hits() and prompt.poll() is None and time.monotonic() < deadline:

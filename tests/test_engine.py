@@ -8,6 +8,7 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+from portable import has_mode
 
 from claude_mcp_call.engine import (
     Answer,
@@ -281,10 +282,9 @@ def test_neutral_cwd_and_cache_are_private_even_when_they_exist(tmp_path: Path) 
     (cache / "workdir").chmod(0o755)
     first = neutral_cwd({"XDG_CACHE_HOME": str(tmp_path)})
     assert first == cache / "workdir" == neutral_cwd({"XDG_CACHE_HOME": str(tmp_path)})
-    assert cache.stat().st_mode & 0o777 == 0o700
-    assert first.stat().st_mode & 0o777 == 0o700
+    assert has_mode(cache, 0o700) and has_mode(first, 0o700)
     fresh = private_dir(tmp_path / "new" / "dir")
-    assert fresh.stat().st_mode & 0o777 == 0o700
+    assert has_mode(fresh, 0o700)
 
 
 def test_private_dir_refuses_a_symlink(tmp_path: Path) -> None:

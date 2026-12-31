@@ -1,11 +1,14 @@
+
 """The release script of CI, against a local origin and a fake `gh`."""
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the release script runs on Linux")
 SCRIPT = Path(__file__).resolve().parents[1] / ".github" / "scripts" / "release.sh"
 FAKE_GH = """#!/bin/sh
 [ -z "$GH_DOWN" ] || exit 1

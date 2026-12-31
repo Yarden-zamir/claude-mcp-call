@@ -2,9 +2,6 @@ import contextlib
 import json
 import os
 import shutil
-import signal
-import socket
-import stat
 import sys
 import tempfile
 import threading
@@ -15,6 +12,7 @@ from pathlib import Path
 from typing import ClassVar
 
 import pytest
+from portable import Listener, has_mode, kill
 
 from claude_mcp_call import (
     Answer,
@@ -39,12 +37,13 @@ from claude_mcp_call.daemon import (
     Pool,
     Slot,
     _locked,
-    _pid_alive,
     daemon_env,
     is_older,
     socket_dir,
 )
 from claude_mcp_call.engine import ServerInfo
+from claude_mcp_call.system import WINDOWS, connect, is_channel
+from claude_mcp_call.system import pid_alive as _pid_alive
 
 
 @pytest.fixture
@@ -64,7 +63,7 @@ def sock(home: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     stop_daemon(path, timeout=10)
     pid_text = path.with_suffix(".pid").read_text().strip() if path.with_suffix(".pid").exists() else ""
     if pid_text.isdigit() and _pid_alive(int(pid_text)):
-        os.kill(int(pid_text), signal.SIGKILL)
+        kill(int(pid_text))
     shutil.rmtree(root, ignore_errors=True)
 
 
@@ -169,10 +168,10 @@ def test_auto_start_private_files_and_calls(fake_claude: tuple[str, ...], sock: 
         assert c["echo"].echo(text="hi") == '{"text": "hi"}'
         status = c.status()
     folder = sock.parent
-    assert stat.S_IMODE(folder.stat().st_mode) == 0o700
-    assert stat.S_ISSOCK(sock.lstat().st_mode) and stat.S_IMODE(sock.lstat().st_mode) == 0o600
+    assert has_mode(folder, 0o700)
+    assert is_channel(sock) and has_mode(sock, 0o600)
     for name in ("daemon.pid", "daemon.log"):
-        assert stat.S_IMODE((folder / name).stat().st_mode) == 0o600
+        assert has_mode(folder / name, 0o600)
     assert status["pid"] == int((folder / "daemon.pid").read_text()) != os.getpid()
     assert status["workers"] == 1 and status["socket"] == str(sock)
     assert stop_daemon(sock) is True
@@ -287,16 +286,10 @@ def test_five_identical_reads_make_one_upstream_call(fake_claude: tuple[str, ...
 
 def test_stale_socket_and_pidfile_are_replaced(fake_claude: tuple[str, ...], sock: Path) -> None:
     sock.parent.mkdir(parents=True, mode=0o700)
-    stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    stale.bind(str(sock))
-    stale.close()  # the file stays, nobody listens: connect() is refused
+    Listener(sock).socket.close()  # the file stays, nobody listens: connect() is refused
     sock.with_suffix(".pid").write_text("999999\n")
     with pytest.raises(ConnectionRefusedError):
-        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            probe.connect(str(sock))
-        finally:
-            probe.close()
+        connect(sock)
     with client(fake_claude) as c:
         assert c["echo"].echo(x=1) == '{"x": 1}'
         pid = c.status()["pid"]
@@ -319,7 +312,7 @@ def test_daemon_crash_recovery(fake_claude: tuple[str, ...], sock: Path) -> None
         thread = threading.Thread(target=in_flight)
         thread.start()
         wait_until(lambda: any(w["busy"] for w in pool_workers(c.status())))
-        os.kill(first, signal.SIGKILL)
+        kill(first)
         thread.join(timeout=10)
         assert len(errors) == 1 and isinstance(errors[0], DaemonError) and "may or may not have run" in str(errors[0])
         wait_until(lambda: not _pid_alive(first))
@@ -664,22 +657,23 @@ def test_custom_socket_folder_is_checked_not_changed_and_relative_paths_work(
         with Client(claude=fake_claude, socket_path=shared, autostart=False) as c, \
                 pytest.raises(DaemonError, match="no claude-mcp-call daemon"):
             c.status()
-        assert stat.S_IMODE(shared.parent.stat().st_mode) == 0o755
+        assert has_mode(shared.parent, 0o755)
         with client(fake_claude, socket_path=shared) as c:
             assert c["echo"].echo(s=1) == '{"s": 1}'
-        assert stat.S_IMODE(shared.parent.stat().st_mode) == 0o755 and stat.S_IMODE(shared.lstat().st_mode) == 0o600
+        assert has_mode(shared.parent, 0o755) and has_mode(shared, 0o600)
         assert stop_daemon(shared)
         loose = root / "loose"
         loose.mkdir()
         loose.chmod(0o777)
-        with Client(claude=fake_claude, socket_path=loose / "d.sock") as c, pytest.raises(DaemonError, match="writable only by you"):
-            c.status()
-        assert stat.S_IMODE(loose.stat().st_mode) == 0o777
+        if not WINDOWS:
+            with Client(claude=fake_claude, socket_path=loose / "d.sock") as c, pytest.raises(DaemonError, match="writable only by you"):
+                c.status()
+        assert has_mode(loose, 0o777)
         monkeypatch.chdir(root)
         with client(fake_claude, socket_path="private/daemon.sock") as c:
             assert c["echo"].echo(r=1) == '{"r": 1}'
-        assert stat.S_ISSOCK(relative.lstat().st_mode) and not (root / "private" / "private").exists()
-        assert stat.S_IMODE(relative.parent.stat().st_mode) == 0o700
+        assert is_channel(relative) and not (root / "private" / "private").exists()
+        assert has_mode(relative.parent, 0o700)
         assert stop_daemon(Path("private/daemon.sock"))
     finally:
         for path in (shared, relative):
@@ -904,13 +898,11 @@ def test_a_newer_client_replaces_the_daemon_that_an_upgrade_left_behind(
         fake_claude: tuple[str, ...], sock: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("claude_mcp_call.daemon.VERSION", "1.2.0")
     sock.parent.mkdir(parents=True, mode=0o700)
-    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    listener.bind(str(sock))
-    listener.listen(8)
+    listener = Listener(sock)
     asked: list[str] = []
 
     def old_daemon() -> None:
-        conn, _ = listener.accept()
+        conn = listener.accept()
         with conn, conn.makefile("rb") as lines:
             for line in lines:
                 request = json.loads(line)
@@ -918,7 +910,7 @@ def test_a_newer_client_replaces_the_daemon_that_an_upgrade_left_behind(
                 result = {"protocol": PROTOCOL, "version": "1.1.0", "pid": 1}
                 conn.sendall(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode() + b"\n")
                 if request["method"] == "shutdown":
-                    listener.close()
+                    listener.socket.close()
                     sock.unlink()
                     return
 
@@ -932,16 +924,14 @@ def test_a_newer_client_replaces_the_daemon_that_an_upgrade_left_behind(
 
 def test_stop_daemon_reports_an_unconfirmed_shutdown(sock: Path) -> None:
     sock.parent.mkdir(parents=True, mode=0o700)
-    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    listener.bind(str(sock))
-    listener.listen(8)
+    listener = Listener(sock)
     stop = threading.Event()
 
     def serve() -> None:  # answers, but never goes away
-        listener.settimeout(0.1)
+        listener.socket.settimeout(0.1)
         while not stop.is_set():
             try:
-                conn, _ = listener.accept()
+                conn = listener.accept()
             except TimeoutError:
                 continue
             with conn, contextlib.suppress(OSError):
@@ -956,10 +946,11 @@ def test_stop_daemon_reports_an_unconfirmed_shutdown(sock: Path) -> None:
     finally:
         stop.set()
         thread.join()
-        listener.close()
+        listener.socket.close()
         sock.unlink()
 
 
+@pytest.mark.skipif(WINDOWS, reason="needs mode bits")
 def test_socket_folder_creation_race(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = tmp_path / "new" / "d.sock"
     original = Path.mkdir
@@ -1074,7 +1065,7 @@ def test_custom_socket_metadata_never_touches_sibling_files(fake_claude: tuple[s
         assert sorted(p.name for p in folder.iterdir()) == ["job.log", "job.pid"]
         meta = daemon.meta_paths(target)
         assert meta.pidfile.parent.parent == root / "cache" / "claude-mcp-call" / "sockets" and meta.log.exists()
-        assert stat.S_IMODE(meta.pidfile.parent.stat().st_mode) == 0o700
+        assert has_mode(meta.pidfile.parent, 0o700)
     finally:
         stop_daemon(target, timeout=5)
         shutil.rmtree(root, ignore_errors=True)

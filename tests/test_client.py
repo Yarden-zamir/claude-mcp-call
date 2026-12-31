@@ -1,16 +1,16 @@
-import os
 import shutil
-import signal
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from portable import kill
 
 import claude_mcp_call
 from claude_mcp_call import Answer, Call, Client, Image, OfferChanged, ToolFailed, ToolSpec, stop_daemon
 from claude_mcp_call import client as client_module
-from claude_mcp_call.daemon import _pid_alive, decode_outcome, encode_outcome
+from claude_mcp_call.daemon import decode_outcome, encode_outcome
+from claude_mcp_call.system import pid_alive as _pid_alive
 
 
 @pytest.fixture
@@ -30,7 +30,7 @@ def c(request: pytest.FixtureRequest, home: Path, fake_claude: tuple[str, ...], 
     stop_daemon(sock, timeout=10)
     pid = sock.with_suffix(".pid")
     if pid.exists() and pid.read_text().strip().isdigit() and _pid_alive(int(pid.read_text())):
-        os.kill(int(pid.read_text()), signal.SIGKILL)
+        kill(int(pid.read_text()))
     shutil.rmtree(root, ignore_errors=True)
 
 

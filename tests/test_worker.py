@@ -4,9 +4,11 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from portable import has_mode
 
 from claude_mcp_call import Answer, Call, Image, ModelWasCalled, ToolFailed, Worker, WorkerError, WorkerState
 from claude_mcp_call.engine import answer_bytes
+from claude_mcp_call.system import pid_alive
 
 
 @pytest.fixture
@@ -292,7 +294,7 @@ def test_close_removes_the_private_workdir(fake_claude: tuple[str, ...], profile
     with Worker(claude=fake_claude, config_dir=profile, timeout=20) as worker:
         own = worker._own_cwd
         assert own is not None and own.parent == isolated_cache / "claude-mcp-call" / "workdir"
-        assert own.stat().st_mode & 0o777 == 0o700
+        assert has_mode(own, 0o700)
     assert not own.exists()
 
 
@@ -445,9 +447,7 @@ def test_crash_with_a_helper_holding_the_pipes(fake_claude: tuple[str, ...], pro
     assert not worker.readers_alive()
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        try:
-            os.kill(helper, 0)
-        except ProcessLookupError:
+        if not pid_alive(helper):
             break
         time.sleep(0.05)
     else:

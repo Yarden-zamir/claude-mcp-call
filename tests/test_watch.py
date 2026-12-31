@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from portable import has_mode
 
 from claude_mcp_call import Answer, Call, ToolFailed, cli
 from claude_mcp_call.policy import ReadOnlyPolicy
@@ -595,7 +596,7 @@ def test_once_keeps_state_and_exit_nonzero_on_changes(tmp_path: Path) -> None:
     code, _, err = run_it(built, client)
     assert code == EXIT_FAILED and kept() == saved and "every source failed; the saved state is unchanged" in err
     assert run_it(built, client)[:2] == (EXIT_OK, "[]\n")
-    assert oct(state.stat().st_mode & 0o777) == "0o600"
+    assert has_mode(state, 0o600)
 
 
 class Hook:
