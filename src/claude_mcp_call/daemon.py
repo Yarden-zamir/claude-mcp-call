@@ -2021,21 +2021,22 @@ def main(argv: Sequence[str] | None = None) -> None:
     path = socket_path(args.socket)
     if args.command == "serve":
         ready: int | None = None
-        if args.detach and sys.platform == "win32":
-            ready = os.dup(1)
-            quiet = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(quiet, 1)
-            os.close(quiet)
-        elif args.detach:
-            # The launcher waits until the daemon listens or loses the lock, and exits with that result.
-            read_end, ready = os.pipe()
-            if os.fork() > 0:
-                os.close(ready)
-                with os.fdopen(read_end, "rb") as pipe:
-                    result = pipe.read()
-                os._exit(SPAWN_RESULTS.get(result.strip(), 1))
-            os.close(read_end)
-            os.setsid()
+        if args.detach:
+            if sys.platform == "win32":
+                ready = os.dup(1)
+                quiet = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(quiet, 1)
+                os.close(quiet)
+            else:
+                # The launcher waits until the daemon listens or loses the lock, and exits with that result.
+                read_end, ready = os.pipe()
+                if os.fork() > 0:
+                    os.close(ready)
+                    with os.fdopen(read_end, "rb") as pipe:
+                        result = pipe.read()
+                    os._exit(SPAWN_RESULTS.get(result.strip(), 1))
+                os.close(read_end)
+                os.setsid()
 
         def report(result: bytes) -> None:
             if ready is not None:
