@@ -12,7 +12,9 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -21,12 +23,56 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 WINDOWS = sys.platform == "win32"
 HANDSHAKE_SECONDS = 5.0
+
+
+def quote(word: str, *, always: bool = False) -> str:
+    """The word as the user's shell reads it: a POSIX shell, or PowerShell on Windows."""
+    if not WINDOWS:
+        return shlex.quote(word)
+    if not always and re.fullmatch(r"[\w./:\\+=-]+", word):
+        return word
+    return "'" + word.replace("'", "''") + "'"
+
+
+def split_words(command: str) -> list[str]:
+    """Shell words. On Windows a backslash separates folders and escapes nothing."""
+    words = shlex.shlex(command, posix=True, punctuation_chars=False)
+    words.whitespace_split = True
+    words.commenters = ""
+    if WINDOWS:
+        words.escape = ""
+    return list(words)
+
+
+def remove(path: Path) -> None:
+    """Delete a file. Windows refuses while a client reads it, which takes a moment, so try again there."""
+    for _ in range(50 if WINDOWS else 0):
+        try:
+            os.unlink(path)
+        except PermissionError:
+            time.sleep(0.02)
+        else:
+            return
+    os.unlink(path)
+
+
+def drop_connection(sock: socket.socket) -> None:
+    """Close a connection that another thread may be reading. On Unix the shutdown wakes that thread. On Windows only
+    closing the handle does, and `close` puts that off while the thread holds a file on the socket."""
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+    with contextlib.suppress(OSError):
+        if WINDOWS:
+            socket.close(sock.detach())
+        else:
+            sock.close()
 
 if sys.platform == "win32":
     import ctypes

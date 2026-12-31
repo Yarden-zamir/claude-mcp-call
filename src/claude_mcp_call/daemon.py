@@ -1854,7 +1854,7 @@ class DaemonServer:
         with contextlib.suppress(FileNotFoundError):
             if not system.is_channel(self.path):
                 raise DaemonError(f"{self.path} exists and is not a socket; remove it")
-            os.unlink(self.path)  # the lock proves no live daemon owns this socket: it is stale
+            system.remove(self.path)  # the lock proves no live daemon owns this socket: it is stale
         listener, self._key = system.listen(self.path)
         listener.settimeout(0.2)
         self._listener = listener
@@ -1902,7 +1902,7 @@ class DaemonServer:
             self._listener = None
         with contextlib.suppress(OSError):
             if self._inode is not None and os.stat(self.path).st_ino == self._inode:
-                os.unlink(self.path)
+                system.remove(self.path)
         if self._lock_fd is not None:
             with contextlib.suppress(OSError):
                 os.ftruncate(self._lock_fd, 0)

@@ -18,7 +18,6 @@ import mimetypes
 import os
 import re
 import secrets
-import shlex
 import shutil
 import socket
 import string
@@ -327,21 +326,20 @@ def resolve_wire_name(call: Call, available: Iterable[str], builtins: Iterable[s
 
 def login_command(server: str, config_dir: str | os.PathLike[str] | None = None) -> str:
     """The exact command that logs in to an MCP server or claude.ai connector in one profile."""
-    return f"{_profile_prefix(config_dir)}claude mcp login {shlex.quote(server)}"
+    return f"{_profile_prefix(config_dir)}claude mcp login {system.quote(server)}"
 
 
 def inspect_command(server: str, config_dir: str | os.PathLike[str] | None = None) -> str:
     """The exact command that shows why an MCP server failed in one profile."""
-    return f"{_profile_prefix(config_dir)}claude mcp get {shlex.quote(server)}"
+    return f"{_profile_prefix(config_dir)}claude mcp get {system.quote(server)}"
 
 
 def _profile_prefix(config_dir: str | os.PathLike[str] | None) -> str:
     if not config_dir:
         return ""
     if system.WINDOWS:  # PowerShell
-        folder = str(config_dir).replace("'", "''")
-        return f"$env:CLAUDE_CONFIG_DIR='{folder}'; "
-    return f"CLAUDE_CONFIG_DIR={shlex.quote(str(config_dir))} "
+        return f"$env:CLAUDE_CONFIG_DIR={system.quote(str(config_dir), always=True)}; "
+    return f"CLAUDE_CONFIG_DIR={system.quote(str(config_dir))} "
 
 
 def unavailable_reason(call: Call, servers: Mapping[str, ServerInfo], tool_names: Iterable[str],
@@ -499,7 +497,8 @@ def _is_content_blocks(parsed: object) -> bool:
     return True
 
 
-_MCP_SPILL = re.compile(r"\AError: result \([^)]*\) exceeds maximum allowed tokens\. Output has been saved to (/[^\n]+?)\.(?:\n|\Z)")
+_MCP_SPILL = re.compile(r"\AError: result \([^)]*\) exceeds maximum allowed tokens\. Output has been saved to "
+                        r"((?:/|[A-Za-z]:[\\/])[^\n]+?)\.(?:\n|\Z)")
 
 
 def spill_path(text: str) -> str | None:
@@ -911,10 +910,7 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
             sockets = list(self._open)
             self._open.clear()
         for sock in sockets:
-            with suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
-            with suppress(OSError):
-                sock.close()
+            system.drop_connection(sock)
         self._thread.join(timeout=5)
 
 

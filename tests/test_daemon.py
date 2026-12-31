@@ -25,6 +25,7 @@ from claude_mcp_call import (
     WorkerError,
     daemon,
     stop_daemon,
+    system,
 )
 from claude_mcp_call.config import Profile
 from claude_mcp_call.daemon import (
@@ -153,6 +154,7 @@ def test_daemon_env_scrubs_nested_session() -> None:
     assert env == {"PATH": "/bin", "ANTHROPIC_API_KEY": "k", "HOME": "/h"}
 
 
+@pytest.mark.skipif(WINDOWS, reason="needs a Unix socket")
 def test_socket_path_too_long_is_explained(fake_claude: tuple[str, ...], tmp_path: Path) -> None:
     deep = tmp_path / ("x" * 120) / "daemon.sock"
     with Client(claude=fake_claude, socket_path=deep) as c, pytest.raises(DaemonError, match="shorter XDG_CACHE_HOME"):
@@ -911,7 +913,7 @@ def test_a_newer_client_replaces_the_daemon_that_an_upgrade_left_behind(
                 conn.sendall(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode() + b"\n")
                 if request["method"] == "shutdown":
                     listener.socket.close()
-                    sock.unlink()
+                    system.remove(sock)
                     return
 
     thread = threading.Thread(target=old_daemon)

@@ -18,6 +18,7 @@ import secrets
 import socket
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -43,6 +44,7 @@ BUILTIN_SOURCE = "builtin"
 PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR = -32700, -32600, -32601, -32602, -32603
 RESOURCE_NOT_FOUND = -32002
 MAX_BODY = 64 * 1024 * 1024
+MAX_DISCARD = 1024 * 1024
 MAX_SESSIONS = 1024
 LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1"})  # IPv4 loopback only: localhost means 127.0.0.1
 
@@ -600,10 +602,23 @@ class HttpProxy:
             def reject(self, code: int, body: object, headers: Mapping[str, str] | None = None) -> None:
                 self.close_connection = True
                 self.reply(code, body, {**(headers or {}), "Connection": "close"})
+                self.discard_body()
+
+            def discard_body(self) -> None:
+                """Take the sent body off the socket, unparsed. Closing over unread bytes resets the connection, and
+                Windows then drops the reply that the client has not read yet. Limited in size and time."""
+                try:
+                    left = min(int(self.headers.get("Content-Length", "0")), MAX_DISCARD)
+                    deadline = time.monotonic() + 1
+                    self.connection.settimeout(1)
+                    while left > 0 and time.monotonic() < deadline and (chunk := self.rfile.read1(left)):
+                        left -= len(chunk)
+                except ValueError, OSError:
+                    pass
 
             def guard(self) -> bool:
                 """Path, Host, Origin and token checks; False after an error reply. A rejected request's body is never
-                read, so the reply closes the connection: the next request can never be parsed out of that body."""
+                parsed, so the reply closes the connection: the next request can never be parsed out of that body."""
                 if urlsplit(self.path).path.rstrip("/") != outer.path.rstrip("/"):
                     self.reject(404, _error(None, INVALID_REQUEST, "not found"))
                     return False

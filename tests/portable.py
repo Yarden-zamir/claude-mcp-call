@@ -1,6 +1,7 @@
 """Checks that read differently on Windows, which has no mode bits, no Unix sockets and no SIGKILL."""
 
 import os
+import shlex
 import signal
 import socket
 import stat
@@ -15,6 +16,13 @@ def has_mode(path: Path, mode: int) -> bool:
 
 def kill(pid: int) -> None:
     os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))  # on Windows every signal of os.kill ends the process
+
+
+def in_profile(folder: str, command: str) -> str:
+    """How a hint names the profile folder in front of a command."""
+    if system.WINDOWS:
+        return f"$env:CLAUDE_CONFIG_DIR='{Path(folder)}'; {command}"
+    return f"CLAUDE_CONFIG_DIR={shlex.quote(folder)} {command}"
 
 
 class Listener:
