@@ -336,7 +336,12 @@ def inspect_command(server: str, config_dir: str | os.PathLike[str] | None = Non
 
 
 def _profile_prefix(config_dir: str | os.PathLike[str] | None) -> str:
-    return f"CLAUDE_CONFIG_DIR={shlex.quote(str(config_dir))} " if config_dir else ""
+    if not config_dir:
+        return ""
+    if system.WINDOWS:  # PowerShell
+        folder = str(config_dir).replace("'", "''")
+        return f"$env:CLAUDE_CONFIG_DIR='{folder}'; "
+    return f"CLAUDE_CONFIG_DIR={shlex.quote(str(config_dir))} "
 
 
 def unavailable_reason(call: Call, servers: Mapping[str, ServerInfo], tool_names: Iterable[str],

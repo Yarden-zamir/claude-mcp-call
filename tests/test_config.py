@@ -119,3 +119,10 @@ def test_default_profile_has_no_config_dir() -> None:
     default = [p for p in profiles if p.name == "default"]
     if default:
         assert default[0].config_dir is None
+
+
+def test_a_profile_folder_is_found_by_its_full_path(tmp_path: Path) -> None:
+    """On Windows a full path has no slash: `C:\\Users\\me\\.claude`."""
+    assert resolve_profile(str(tmp_path.resolve()), []).path == tmp_path.resolve()
+    with pytest.raises(ConfigError, match="unknown profile 'work'"):
+        resolve_profile("work", [])

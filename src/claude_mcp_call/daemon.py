@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import system
-from .config import Config, ConfigError, Profile, discover_profiles, load_config, resolve_profile
+from .config import Config, ConfigError, Profile, discover_profiles, is_path, load_config, resolve_profile
 from .engine import (
     KEPT_PREFIXED_VARS,
     NESTED_SESSION_VARS,
@@ -155,17 +155,13 @@ class Mode:
                 "mcp_config": len(self.mcp_config)}
 
 
-def _path_like(spec: str) -> bool:
-    return "/" in spec or spec.startswith((".", "~"))
-
-
 def normalize_profile(profile: str | os.PathLike[str] | None) -> str | None:
     """A profile name as given; a path-like profile (`./p`, `~/.claude-work`, `/x`) made absolute in the caller's
     folder, so a daemon in another folder reads it the same way."""
     if profile is None:
         return None
     spec = os.fspath(profile)
-    return str(Path(spec).expanduser().resolve()) if _path_like(spec) else spec
+    return str(Path(spec).expanduser().resolve()) if is_path(spec) else spec
 
 
 @dataclass(frozen=True, slots=True)
