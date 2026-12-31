@@ -8,7 +8,9 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+from portable import has_mode, in_profile
 
+from claude_mcp_call import system
 from claude_mcp_call.engine import (
     Answer,
     BoundedHandler,
@@ -120,10 +122,10 @@ def test_wire_names_and_login_command() -> None:
     assert resolve_wire_name(Call("", "mcp__a__my_tool", {}), tools) is None
     assert resolve_wire_name(Call("", "WebFetch", {}), tools, builtins=["ListMcpResourcesTool"]) is None
     assert login_command("atuin") == "claude mcp login atuin"
-    assert login_command("claude.ai Example Docs", "/p/my profile") == (
-        "CLAUDE_CONFIG_DIR='/p/my profile' claude mcp login 'claude.ai Example Docs'")
+    assert login_command("claude.ai Example Docs", Path("/p/my profile")) == (
+        in_profile("/p/my profile", "claude mcp login 'claude.ai Example Docs'"))
     assert login_command("$(rm -rf ~)") == "claude mcp login '$(rm -rf ~)'"
-    assert inspect_command("a'b", "/p") == "CLAUDE_CONFIG_DIR=/p claude mcp get 'a'\"'\"'b'"
+    assert inspect_command("a'b", Path("/p")) == in_profile("/p", "claude mcp get " + ("'a''b'" if system.WINDOWS else "'a'\"'\"'b'"))
 
 
 def test_unavailable_reasons_are_actionable() -> None:
@@ -133,8 +135,8 @@ def test_unavailable_reasons_are_actionable() -> None:
     }
     names = ["mcp__ok__read"]
     assert "claude mcp login auth" in unavailable_reason(Call("auth", "t", {}), servers, names)
-    failed = unavailable_reason(Call("bad", "t", {}), servers, names, "/p/work dir")
-    assert "HTTP 502" in failed and "CLAUDE_CONFIG_DIR='/p/work dir' claude mcp get bad" in failed
+    failed = unavailable_reason(Call("bad", "t", {}), servers, names, Path("/p/work dir"))
+    assert "HTTP 502" in failed and in_profile("/p/work dir", "claude mcp get bad") in failed
     assert "still connecting" in unavailable_reason(Call("wait", "t", {}), servers, names)
     assert "no tool 'x' (tools: read)" in unavailable_reason(Call("ok", "x", {}), servers, names)
     assert "not configured" in unavailable_reason(Call("ghost", "x", {}), servers, names)
@@ -281,10 +283,9 @@ def test_neutral_cwd_and_cache_are_private_even_when_they_exist(tmp_path: Path) 
     (cache / "workdir").chmod(0o755)
     first = neutral_cwd({"XDG_CACHE_HOME": str(tmp_path)})
     assert first == cache / "workdir" == neutral_cwd({"XDG_CACHE_HOME": str(tmp_path)})
-    assert cache.stat().st_mode & 0o777 == 0o700
-    assert first.stat().st_mode & 0o777 == 0o700
+    assert has_mode(cache, 0o700) and has_mode(first, 0o700)
     fresh = private_dir(tmp_path / "new" / "dir")
-    assert fresh.stat().st_mode & 0o777 == 0o700
+    assert has_mode(fresh, 0o700)
 
 
 def test_private_dir_refuses_a_symlink(tmp_path: Path) -> None:

@@ -17,7 +17,6 @@ no connection.
 import argparse
 import base64
 import contextlib
-import fcntl
 import hashlib
 import importlib.metadata
 import itertools
@@ -37,7 +36,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NamedTuple
 
-from .config import Config, ConfigError, Profile, discover_profiles, load_config, resolve_profile
+from . import system
+from .config import Config, ConfigError, Profile, discover_profiles, is_path, load_config, resolve_profile
 from .engine import (
     KEPT_PREFIXED_VARS,
     NESTED_SESSION_VARS,
@@ -155,17 +155,13 @@ class Mode:
                 "mcp_config": len(self.mcp_config)}
 
 
-def _path_like(spec: str) -> bool:
-    return "/" in spec or spec.startswith((".", "~"))
-
-
 def normalize_profile(profile: str | os.PathLike[str] | None) -> str | None:
     """A profile name as given; a path-like profile (`./p`, `~/.claude-work`, `/x`) made absolute in the caller's
     folder, so a daemon in another folder reads it the same way."""
     if profile is None:
         return None
     spec = os.fspath(profile)
-    return str(Path(spec).expanduser().resolve()) if _path_like(spec) else spec
+    return str(Path(spec).expanduser().resolve()) if is_path(spec) else spec
 
 
 @dataclass(frozen=True, slots=True)
@@ -1444,7 +1440,7 @@ def socket_path(path: str | os.PathLike[str] | None = None) -> Path:
 
 
 def _check_path(path: Path) -> None:
-    if len(os.fsencode(path)) > SUN_PATH_MAX:
+    if not system.WINDOWS and len(os.fsencode(path)) > SUN_PATH_MAX:
         raise DaemonError(f"socket path {path} is longer than {SUN_PATH_MAX} bytes; set a shorter XDG_CACHE_HOME")
 
 
@@ -1465,7 +1461,7 @@ def socket_dir(path: Path, *, create: bool) -> Path:
         info = parent.stat()
     if not stat.S_ISDIR(info.st_mode):
         raise DaemonError(f"{parent} is not a folder")
-    if info.st_uid != os.getuid() or info.st_mode & 0o022:
+    if system.is_exposed(parent, info, 0o022):
         raise DaemonError(f"{parent} must belong to you and be writable only by you (mode {oct(info.st_mode & 0o777)}, "
                           f"owner {info.st_uid}); choose another socket folder")
     return parent
@@ -1503,6 +1499,7 @@ def daemon_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
 
 SPAWN_BOUND = 0  # the new daemon listens
 SPAWN_BUSY = 3  # another daemon owns the socket
+SPAWN_RESULTS = {b"bound": SPAWN_BOUND, b"busy": SPAWN_BUSY}
 
 
 def spawn_daemon(path: Path, timeout: float = 20.0) -> int:
@@ -1518,13 +1515,13 @@ def spawn_daemon(path: Path, timeout: float = 20.0) -> int:
             if os.fstat(fd).st_size > 1_000_000:
                 os.ftruncate(fd, 0)
         # -P: never import from the current folder; cwd: the private cache folder.
-        proc = subprocess.Popen([sys.executable, "-P", "-m", "claude_mcp_call.daemon", "serve", "--socket", str(path), "--detach"],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=fd, cwd=folder, env=daemon_env(),
-                                start_new_session=True, close_fds=True)
+        proc = system.popen_daemon([sys.executable, "-P", "-m", "claude_mcp_call.daemon", "serve", "--socket", str(path), "--detach"],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if system.WINDOWS else subprocess.DEVNULL,
+                                   stderr=fd, cwd=folder, env=daemon_env(), close_fds=True)
     finally:
         os.close(fd)
     try:
-        return proc.wait(timeout=timeout)
+        return system.wait_ready(proc, timeout, SPAWN_RESULTS)
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
@@ -1543,7 +1540,7 @@ def start_daemon(path: Path, timeout: float = 20.0) -> socket.socket:
     try:
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                system.try_lock(fd)
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
@@ -1569,13 +1566,7 @@ def start_daemon(path: Path, timeout: float = 20.0) -> socket.socket:
 
 
 def _connect(path: Path) -> socket.socket:
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        sock.connect(str(path))
-    except BaseException:
-        sock.close()
-        raise
-    return sock
+    return system.connect(path)
 
 
 class _NotSent(DaemonError):
@@ -1788,7 +1779,7 @@ def stop_daemon(path: Path | None = None, timeout: float = 15.0) -> bool:
     pidfile = Path(reply["pidfile"]) if isinstance(reply.get("pidfile"), str) else meta_paths(target).pidfile
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if not _accepts(target) and not _locked(pidfile) and (pid is None or not _pid_alive(pid)):
+        if not _accepts(target) and not _locked(pidfile) and (pid is None or not system.pid_alive(pid)):
             return True
         time.sleep(0.05)
     raise DaemonError(f"the daemon at {target} (pid {pid}) did not confirm its shutdown within {timeout:.0f} s")
@@ -1809,16 +1800,6 @@ def _read_pid(path: Path) -> int | None:
         return None
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 def _locked(pidfile: Path) -> bool:
     """True while some daemon holds the lock on `pidfile`."""
     try:
@@ -1826,7 +1807,7 @@ def _locked(pidfile: Path) -> bool:
     except OSError:
         return False
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        system.try_lock(fd, shared=True)
     except BlockingIOError:
         return True
     finally:
@@ -1852,6 +1833,7 @@ class DaemonServer:
         self._conn_lock = threading.Lock()
         self._connections = 0
         self._listener: socket.socket | None = None
+        self._key: bytes | None = None
         self._lock_fd: int | None = None
         self._inode: int | None = None
         self.started = time.monotonic()
@@ -1863,25 +1845,17 @@ class DaemonServer:
         pidfile = self.pidfile
         fd = os.open(pidfile, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            system.try_lock(fd)
         except BlockingIOError:
             os.close(fd)
             raise DaemonRunning(f"another daemon owns {self.path}") from None
         os.fchmod(fd, 0o600)
         self._lock_fd = fd
         with contextlib.suppress(FileNotFoundError):
-            mode = os.lstat(self.path).st_mode
-            if not stat.S_ISSOCK(mode):
+            if not system.is_channel(self.path):
                 raise DaemonError(f"{self.path} exists and is not a socket; remove it")
-            os.unlink(self.path)  # the lock proves no live daemon owns this socket: it is stale
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        old = os.umask(0o177)
-        try:
-            listener.bind(str(self.path))
-        finally:
-            os.umask(old)
-        os.chmod(self.path, 0o600)
-        listener.listen(128)
+            system.remove(self.path)  # the lock proves no live daemon owns this socket: it is stale
+        listener, self._key = system.listen(self.path)
         listener.settimeout(0.2)
         self._listener = listener
         self._inode = os.stat(self.path).st_ino
@@ -1928,7 +1902,7 @@ class DaemonServer:
             self._listener = None
         with contextlib.suppress(OSError):
             if self._inode is not None and os.stat(self.path).st_ino == self._inode:
-                os.unlink(self.path)
+                system.remove(self.path)
         if self._lock_fd is not None:
             with contextlib.suppress(OSError):
                 os.ftruncate(self._lock_fd, 0)
@@ -1949,6 +1923,8 @@ class DaemonServer:
                 conn.sendall(data)
 
         try:
+            if not system.admit(conn, self._key):
+                return
             with conn.makefile("rb") as reader:
                 while True:
                     line = reader.readline(MAX_LINE)
@@ -2046,20 +2022,26 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.command == "serve":
         ready: int | None = None
         if args.detach:
-            # The launcher waits until the daemon listens or loses the lock, and exits with that result.
-            read_end, ready = os.pipe()
-            if os.fork() > 0:
-                os.close(ready)
-                with os.fdopen(read_end, "rb") as pipe:
-                    result = pipe.read()
-                os._exit({b"bound": SPAWN_BOUND, b"busy": SPAWN_BUSY}.get(result, 1))
-            os.close(read_end)
-            os.setsid()
+            if sys.platform == "win32":
+                ready = os.dup(1)
+                quiet = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(quiet, 1)
+                os.close(quiet)
+            else:
+                # The launcher waits until the daemon listens or loses the lock, and exits with that result.
+                read_end, ready = os.pipe()
+                if os.fork() > 0:
+                    os.close(ready)
+                    with os.fdopen(read_end, "rb") as pipe:
+                        result = pipe.read()
+                    os._exit(SPAWN_RESULTS.get(result.strip(), 1))
+                os.close(read_end)
+                os.setsid()
 
         def report(result: bytes) -> None:
             if ready is not None:
                 with contextlib.suppress(OSError):
-                    os.write(ready, result)
+                    os.write(ready, result + b"\n")
                 os.close(ready)
 
         idle_exit = _env_float(os.environ, "CMCP_DAEMON_IDLE_EXIT", IDLE_EXIT)

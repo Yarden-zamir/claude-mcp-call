@@ -2,20 +2,19 @@ import ast
 import base64
 import io
 import json
-import os
 import shutil
-import signal
 import tempfile
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
+from portable import kill
 
 from claude_mcp_call import Answer, Call, Client, DaemonError, OfferChanged, ToolSpec, cli, stop_daemon
-from claude_mcp_call.daemon import _pid_alive
 from claude_mcp_call.proxy import Proxy
 from claude_mcp_call.stubs import class_name, emit_pyi
+from claude_mcp_call.system import pid_alive as _pid_alive
 
 
 class Run:
@@ -285,7 +284,7 @@ def daemon_home(home: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
         stop_daemon(sock, timeout=10)
         pid = sock.with_suffix(".pid")
         if pid.exists() and pid.read_text().strip().isdigit() and _pid_alive(int(pid.read_text())):
-            os.kill(int(pid.read_text()), signal.SIGKILL)
+            kill(int(pid.read_text()))
         shutil.rmtree(root, ignore_errors=True)
 
 

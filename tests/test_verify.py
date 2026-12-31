@@ -3,6 +3,7 @@ import os
 import pytest
 
 from claude_mcp_call import Call, VerifyFailed, verify
+from claude_mcp_call.system import pid_alive
 from claude_mcp_call.verify import main
 
 
@@ -103,9 +104,7 @@ def test_trap_check_ends_helpers_of_the_prompt(fake_claude: tuple[str, ...], tmp
     helper = int(pidfile.read_text())
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        try:
-            os.kill(helper, 0)
-        except ProcessLookupError:
+        if not pid_alive(helper):
             return
         time.sleep(0.05)
     pytest.fail("the trap prompt's helper outlived the check")

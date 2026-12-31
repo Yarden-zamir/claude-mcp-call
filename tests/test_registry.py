@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import pytest
+from portable import in_profile
 
 from claude_mcp_call.config import Config, Profile
 from claude_mcp_call.engine import ServerInfo, ToolSpec
@@ -80,11 +81,11 @@ def test_routing_across_profiles_and_diagnostics() -> None:
 def test_diagnose_messages() -> None:
     assert diagnose(ServerInfo("a", "connected")) is None
     assert diagnose(ServerInfo("x y", "needs-auth"), WORK) == (
-        "x y in profile 'work' needs login: run `CLAUDE_CONFIG_DIR=/p/.claude-work claude mcp login 'x y'`")
+        f"x y in profile 'work' needs login: run `{in_profile('/p/.claude-work', "claude mcp login 'x y'")}`")
     spaced = Profile("odd", Path("/p/my profile"), "config")
     failed = diagnose(ServerInfo("a$b", "failed", error="HTTP 410"), spaced)
     assert failed is not None and "HTTP 410" in failed
-    assert "`CLAUDE_CONFIG_DIR='/p/my profile' claude mcp get 'a$b'`" in failed
+    assert f"`{in_profile('/p/my profile', "claude mcp get 'a$b'")}`" in failed
     pending = diagnose(ServerInfo("a", "pending"))
     assert pending is not None and "connect_timeout" in pending
 

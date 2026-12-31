@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from claude_mcp_call import Answer, Call, Image, OfferChanged, ReadOnlyPolicy, ServerInfo, ToolFailed, ToolSpec
+from claude_mcp_call import Answer, Call, Image, OfferChanged, ReadOnlyPolicy, ServerInfo, ToolFailed, ToolSpec, system
 from claude_mcp_call.config import Profile
 from claude_mcp_call.proxy import PROTOCOL_VERSIONS, HttpProxy, Proxy, parse_bind, serve_stdio
 from claude_mcp_call.registry import RegistryError, ServerEntry
@@ -565,4 +565,4 @@ def test_http_end_to_end(isolated_home: Path, fake_claude: tuple[str, ...]) -> N
         conn.close()
     finally:
         proc.terminate()
-        assert proc.wait(timeout=30) == 0
+        assert proc.wait(timeout=30) == (1 if system.WINDOWS else 0)  # Windows ends the process, it sends no signal

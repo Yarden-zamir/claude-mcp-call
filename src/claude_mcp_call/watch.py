@@ -26,7 +26,6 @@ Modes (see `run`): wait (block until the first batch, exit 0), follow (NDJSON ba
 import contextlib
 import copy
 import dataclasses
-import fcntl
 import hashlib
 import hmac
 import ipaddress
@@ -48,6 +47,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import IO, Protocol
 
+from . import system
 from .config import Config, ConfigError, expand, load_config
 from .engine import RESOURCE_TOOLS, Answer, Call, ModelWasCalled, ToolFailed, sanitize_name
 from .extract import (
@@ -1744,7 +1744,7 @@ class StateLock:
         deadline = time.monotonic() + self.wait
         while True:
             try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                system.try_lock(handle.fileno())
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
@@ -1758,7 +1758,7 @@ class StateLock:
     def __exit__(self, *_: object) -> None:
         if self._handle is not None:
             with contextlib.suppress(OSError):
-                fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
+                system.unlock(self._handle.fileno())
             self._handle.close()
             self._handle = None
 

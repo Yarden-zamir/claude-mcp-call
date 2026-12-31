@@ -224,6 +224,11 @@ def discover_profiles(config: Config | None = None, env: Mapping[str, str] | Non
     return sorted(found.values(), key=lambda p: (p.name != DEFAULT_PROFILE, p.name))
 
 
+def is_path(spec: str) -> bool:
+    """Whether a profile is given as a folder, such as `~/.claude-work` or `C:\\Users\\me\\.claude`, not as a name."""
+    return "/" in spec or os.sep in spec or spec.startswith((".", "~"))
+
+
 def resolve_profile(spec: str | None, profiles: list[Profile], config: Config | None = None) -> Profile:
     """A profile by name or path. None picks `default_profile`, then the default ~/.claude profile."""
     wanted = spec or (config.default_profile if config else None) or DEFAULT_PROFILE
@@ -231,7 +236,7 @@ def resolve_profile(spec: str | None, profiles: list[Profile], config: Config | 
         if profile.name == wanted:
             return profile
     path = Path(wanted).expanduser()
-    if "/" in wanted or wanted.startswith((".", "~")):
+    if is_path(wanted):
         resolved = path.resolve()
         for profile in profiles:
             if profile.path == resolved:

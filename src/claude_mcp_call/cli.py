@@ -23,7 +23,6 @@ import json
 import mimetypes
 import os
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -36,6 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
 
+from . import system
 from .client import Client
 from .config import Config, ConfigError, discover_profiles, load_config, resolve_profile
 from .daemon import VERSION, DaemonConnection, DaemonError, daemon_env, default_socket_path, discovery_env, stop_daemon
@@ -160,7 +160,7 @@ def command(name: str, help: str, configure: Callable[[argparse.ArgumentParser],
 def claude_command() -> tuple[str, ...]:
     """The `claude` command: `$CMCP_CLAUDE` (shell words) or `claude`."""
     raw = os.environ.get("CMCP_CLAUDE", "").strip()
-    return tuple(shlex.split(raw)) if raw else ("claude",)
+    return tuple(system.split_words(raw)) if raw else ("claude",)
 
 
 # --- Arguments: key=value with live JSON-schema coercion -------------------------------------------------
@@ -610,7 +610,7 @@ def cmd_help(ctx: Context, ns: argparse.Namespace) -> int:
     ctx.print()
     ctx.print(f"Read-only mode{' (always on for this server)' if always else ''}: {'allowed' if verdict else 'blocked'} ({verdict.reason})")
     example = " ".join(f"{n}=..." for n in req)
-    ctx.print(f"Example: cmcp {shlex.quote(ns.server)} {shlex.quote(spec.name)} {example}".rstrip())
+    ctx.print(f"Example: cmcp {system.quote(ns.server)} {system.quote(spec.name)} {example}".rstrip())
     return EXIT_OK
 
 
@@ -890,7 +890,7 @@ def cmd_doctor(ctx: Context, ns: argparse.Namespace) -> int:
     if found:
         try:
             # The daemon's scrubbed environment: no nested-session variables, inherited profile or proxy token.
-            done = subprocess.run([*claude, "--version"], check=False, capture_output=True, text=True, timeout=20,
+            done = subprocess.run(system.resolve_program([*claude, "--version"]), check=False, capture_output=True, text=True, timeout=20,
                                   stdin=subprocess.DEVNULL, env=daemon_env())
             ok = done.returncode == 0
             detail = done.stdout.strip() if ok else f"`{claude[0]} --version` exited {done.returncode}: {done.stderr.strip()[:300]}"

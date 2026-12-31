@@ -18,9 +18,7 @@ import mimetypes
 import os
 import re
 import secrets
-import shlex
 import shutil
-import signal
 import socket
 import string
 import subprocess
@@ -34,6 +32,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NamedTuple, Self
 from urllib.parse import urlsplit
+
+from . import system
 
 __all__ = [
     "Answer",
@@ -326,16 +326,20 @@ def resolve_wire_name(call: Call, available: Iterable[str], builtins: Iterable[s
 
 def login_command(server: str, config_dir: str | os.PathLike[str] | None = None) -> str:
     """The exact command that logs in to an MCP server or claude.ai connector in one profile."""
-    return f"{_profile_prefix(config_dir)}claude mcp login {shlex.quote(server)}"
+    return f"{_profile_prefix(config_dir)}claude mcp login {system.quote(server)}"
 
 
 def inspect_command(server: str, config_dir: str | os.PathLike[str] | None = None) -> str:
     """The exact command that shows why an MCP server failed in one profile."""
-    return f"{_profile_prefix(config_dir)}claude mcp get {shlex.quote(server)}"
+    return f"{_profile_prefix(config_dir)}claude mcp get {system.quote(server)}"
 
 
 def _profile_prefix(config_dir: str | os.PathLike[str] | None) -> str:
-    return f"CLAUDE_CONFIG_DIR={shlex.quote(str(config_dir))} " if config_dir else ""
+    if not config_dir:
+        return ""
+    if system.WINDOWS:  # PowerShell
+        return f"$env:CLAUDE_CONFIG_DIR={system.quote(str(config_dir), always=True)}; "
+    return f"CLAUDE_CONFIG_DIR={system.quote(str(config_dir))} "
 
 
 def unavailable_reason(call: Call, servers: Mapping[str, ServerInfo], tool_names: Iterable[str],
@@ -493,7 +497,8 @@ def _is_content_blocks(parsed: object) -> bool:
     return True
 
 
-_MCP_SPILL = re.compile(r"\AError: result \([^)]*\) exceeds maximum allowed tokens\. Output has been saved to (/[^\n]+?)\.(?:\n|\Z)")
+_MCP_SPILL = re.compile(r"\AError: result \([^)]*\) exceeds maximum allowed tokens\. Output has been saved to "
+                        r"((?:/|[A-Za-z]:[\\/])[^\n]+?)\.(?:\n|\Z)")
 
 
 def spill_path(text: str) -> str | None:
@@ -905,10 +910,7 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
             sockets = list(self._open)
             self._open.clear()
         for sock in sockets:
-            with suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
-            with suppress(OSError):
-                sock.close()
+            system.drop_connection(sock)
         self._thread.join(timeout=5)
 
 
@@ -947,7 +949,7 @@ def private_dir(path: Path) -> Path:
     with suppress(OSError):
         path.chmod(0o700)
     info = path.stat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+    if system.is_exposed(path, info, 0o077):
         raise WorkerError(f"{path} is not private (mode {oct(info.st_mode & 0o777)}, owner {info.st_uid})")
     return path
 
@@ -964,18 +966,13 @@ def project_slug(cwd: Path) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", str(cwd.resolve()))
 
 
-def signal_group(pgid: int, sig: int) -> None:
-    with suppress(ProcessLookupError, PermissionError):
-        os.killpg(pgid, sig)
-
-
 def end_process_group(proc: subprocess.Popen[str] | subprocess.Popen[bytes], grace: float = 2.0) -> None:
-    """End a child started with `start_new_session=True` and everything left in its process group: SIGTERM, a
-    short grace period, then SIGKILL. Safe on success, timeout and early exit alike."""
-    signal_group(proc.pid, signal.SIGTERM)
+    """End a child of `system.popen_group` and everything left in its process group: SIGTERM, a short grace
+    period, then SIGKILL. Safe on success, timeout and early exit alike."""
+    system.end_group(proc.pid, force=False)
     with suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=grace)
-    signal_group(proc.pid, signal.SIGKILL)
+    system.end_group(proc.pid, force=True)
     proc.wait()
 
 
@@ -1158,9 +1155,9 @@ class Worker:
             # A new session makes every process the worker starts (Claude Code, its MCP servers, their helpers)
             # one process group that close() can end as a whole.
             try:
-                self._proc = subprocess.Popen(
+                self._proc = system.popen_group(
                     command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
-                    cwd=workdir, env=child_env(self._server.url, self.config_dir, self._base_env), start_new_session=True,
+                    cwd=workdir, env=child_env(self._server.url, self.config_dir, self._base_env),
                 )
             except OSError as exc:
                 raise WorkerError(f"could not run Claude Code ({self.claude[0]}): {exc}") from exc
@@ -1193,11 +1190,11 @@ class Worker:
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    signal_group(proc.pid, signal.SIGTERM)
+                    system.end_group(proc.pid, force=False)
                     try:
                         proc.wait(timeout=5)
                     except subprocess.TimeoutExpired:
-                        signal_group(proc.pid, signal.SIGKILL)
+                        system.end_group(proc.pid, force=True)
                         proc.wait()
         finally:
             if proc is not None:
@@ -1223,13 +1220,13 @@ class Worker:
     def _end_group(self, pgid: int) -> None:
         """End every leftover process of the worker's group (helpers that inherited the pipes) and join the
         readers, which return once the last writer of each pipe is gone."""
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+        for force in (False, True):
             if not any(r.is_alive() for r in self._readers):
                 break
-            signal_group(pgid, sig)
+            system.end_group(pgid, force=force)
             for reader in self._readers:
                 reader.join(timeout=2)
-        signal_group(pgid, signal.SIGKILL)
+        system.end_group(pgid, force=True)
 
     def readers_alive(self) -> bool:
         return any(r.is_alive() for r in self._readers)
