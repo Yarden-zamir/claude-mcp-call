@@ -28,7 +28,7 @@ Requires **Python 3.15+** and **[Claude Code](https://code.claude.com)** on `PAT
 # macOS / Linux (Homebrew, installs python@3.15 if needed):
 brew install yarden-zamir/tap/claude-mcp-call
 
-# Or with uv:
+# Windows, or anywhere with uv:
 uv tool install git+https://github.com/Yarden-zamir/claude-mcp-call
 ```
 
@@ -36,6 +36,9 @@ Installs two identical commands: `cmcp` and `claude-mcp-call`. The Homebrew wrap
 `claude_mcp_call.py` in the current folder never replaces the package. Homebrew also installs the example recipes
 (`$(brew --prefix)/share/claude-mcp-call/recipes`) and example agent skills
 (`$(brew --prefix)/share/claude-mcp-call/skills`) and points `@recipe` lookups at the recipes folder.
+
+On Windows, run `cmcp daemon stop` before you upgrade, because Windows does not replace files in use. Login hints are
+PowerShell commands there.
 
 ## Setup and authentication
 
@@ -574,6 +577,9 @@ was in flight raises `DaemonError`, because it may have run).
   (`stop` waits until the daemon is confirmed gone). It runs with the environment
   of the process that started it, minus nested Claude Code session variables and `CLAUDE_CONFIG_DIR`.
 - Only your user can reach the socket. Any client on it can start workers with any `claude` command, as you.
+- On Windows, where Python has no Unix sockets, the daemon listens on a random loopback port. The file at the socket
+  path holds that port and a random key. Client and daemon prove to each other that they know the key before the
+  first request. The folder is in your user profile, which other users cannot read.
 
 ### Low level: `Worker`
 
